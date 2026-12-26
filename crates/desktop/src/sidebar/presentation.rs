@@ -29,20 +29,17 @@ pub(crate) fn metrics(t: &ThemeSnapshot) -> Metrics {
         slot: details.icon_slot.max(20.),
         gap: details.name_gap.max(7.),
         padding: 12.,
-        radius: ui_style::Metrics::new(t).row_radius,
+        radius: if t.explorer { 4. } else { ui_style::Metrics::new(t).row_radius },
         drive: (t.font_size * 1.5 + 20.).ceil().max(40.),
     }
 }
 fn selected(d: Stateful<Div>, value: bool, t: &ThemeSnapshot) -> Stateful<Div> {
     d.relative()
         .rounded(px(metrics(t).radius))
-        .text_color(rgb(if value { t.accent } else { t.text }))
+        .text_color(rgb(if value && !t.explorer { t.accent } else { t.text }))
         .when(value, |d| {
-            d.bg(ui_style::role_surface(
-                t,
-                ui_style::SurfaceRole::FileSelected,
-            ))
-            .font_weight(FontWeight::MEDIUM)
+            d.bg(ui_style::surface(t, ui_style::explorer::sidebar_selection(t)))
+            .when(!t.explorer, |d| d.font_weight(FontWeight::MEDIUM))
             .child(
                 div()
                     .absolute()
@@ -55,6 +52,9 @@ fn selected(d: Stateful<Div>, value: bool, t: &ThemeSnapshot) -> Stateful<Div> {
             )
         })
         .hover(|d| {
+            if value && t.explorer {
+                return d.bg(ui_style::surface(t, ui_style::explorer::sidebar_selection(t)));
+            }
             d.bg(ui_style::role_surface(
                 t,
                 if value {
@@ -256,9 +256,19 @@ pub(crate) fn heading(
     density: Density,
     t: &ThemeSnapshot,
 ) -> Div {
+    let side = if density.sidebar_labels() { 16. } else { metrics(t).icon };
+    heading_with_icon(label, icon.render(t, side, t.muted).into_any_element(), trailing, density, t)
+}
+
+pub(super) fn heading_with_icon(
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    trailing: Option<AnyElement>,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Div {
     let m = metrics(t);
-    let label = label.into();
-    div()
+    let heading = div()
         .h(px(m.heading))
         .line_height(px(m.heading))
         .flex_none()
@@ -270,18 +280,20 @@ pub(crate) fn heading(
             4.
         }))
         .text_size(px(m.secondary))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(t.muted))
-        .when(density.sidebar_labels(), |d| {
-            d.gap(px(m.gap))
-                .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center()
-                    .child(icon.render(t, 16., t.muted)))
-                .child(div().flex_1().min_w_0().truncate().child(label))
-                .children(trailing)
-        })
-        .when(!density.sidebar_labels(), |d| {
-            d.child(icon.render(t, m.icon, t.muted))
-        })
+        .when(!t.explorer, |d| d.font_weight(FontWeight::MEDIUM))
+        .when(t.explorer && density.sidebar_labels(), |d| d.pl(px(3.)))
+        .text_color(rgb(t.muted));
+    if !density.sidebar_labels() {
+        return heading.child(icon);
+    }
+    heading.gap(px(m.gap))
+        .child(div().w(px(m.slot)).flex_none().flex().items_center().justify_center().child(icon))
+        .child(div().flex_1().min_w_0().child(
+            ui_elided_label::label(label, m.secondary, ui_elided_label::Elide::Tail)
+                .with_inherited_line_height()
+                .with_clipped_tooltip(Some(t)),
+        ))
+        .children(trailing)
 }
 /// Use the final space after the icon, padding and any sidebar animation.
 /// Both fonts share one baseline, even when the two text sizes differ.
@@ -359,6 +371,7 @@ pub(crate) fn drive(
     density: Density,
     t: &ThemeSnapshot,
     letter: Option<char>,
+    mapped: bool,
     is_selected: bool,
     show_hint: bool,
 ) -> Stateful<Div> {
@@ -370,9 +383,14 @@ pub(crate) fn drive(
     let bar = chrome::capacity_fraction(used, total);
     // The expanded caption already shows the drive letter. Reserve the
     // miniature on the disk itself for the collapsed, icon-only rail.
-    let icon = if density.sidebar_labels() { Icon::Drive } else { Icon::SidebarDrive(letter) };
-    let icon = icon.render(t, if density.sidebar_labels() { m.icon } else { chrome::ChromeRoles::SIDEBAR_DRIVE_ICON },
-        if is_selected { t.accent } else { t.text });
+    let ink = if is_selected { t.accent } else { t.text };
+    let icon = if !density.sidebar_labels() {
+        Icon::SidebarDrive(letter).render(t, chrome::ChromeRoles::SIDEBAR_DRIVE_ICON, ink)
+    } else if crate::ui_icons::locations::enabled(t) {
+        crate::ui_icons::locations::drive(letter, mapped, m.icon, ink)
+    } else {
+        Icon::Drive.render(t, m.icon, ink)
+    };
     let row = div()
         .id(id).w_full()
         .h_auto().min_h(px(if density.sidebar_labels() {m.drive}else{m.row}))
@@ -400,7 +418,9 @@ pub(crate) fn drive(
                 .when(!density.sidebar_labels(), |d| d.justify_center()),
         )
         .when(density.sidebar_labels(), |d| {
-            d.children(bar.map(|fraction| capacity_bar(fraction, t)))
+            d.children(bar.map(|fraction| if t.explorer {
+                div().pl(px(m.slot + m.gap)).child(capacity_bar(fraction, t))
+            } else { capacity_bar(fraction, t) }))
         })
         .when(show_hint, |row| row.tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {

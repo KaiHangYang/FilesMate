@@ -1,6 +1,10 @@
 //! A real vertical scrollbar for the bounded popup, shared by pointer, keyboard and UIA.
 use super::*;
 use std::{cell::Cell,rc::Rc};
+// At fractional DPI a fully visible body may report a fractional scroll
+// range after the viewport and content are rounded to physical pixels.
+const SCROLL_EPSILON: f32 = 1.0;
+
 impl HistoryPanel{
     pub(crate) fn popup_open_for(&self,generation:u64)->bool{self.popup_open&&self.time_generation==generation}
     pub(crate) fn set_scroll(&self,value:f64,cx:&mut Context<Self>){
@@ -11,10 +15,10 @@ impl HistoryPanel{
 pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:&ThemeSnapshot,cx:&mut App)->AnyElement{
     let p=panel.read(cx);let handle=p.scroll.clone();let generation=p.time_generation;let focus=p.scroll_focus.clone();
     let maximum=f32::from(handle.max_offset().height).max(0.);let value=(-f32::from(handle.offset().y)).clamp(0.,maximum);
-    if maximum <= 0.5 {
+    if maximum <= SCROLL_EPSILON {
         let owner = panel.downgrade();
         return canvas(|_, _, _| {}, move |_, _, _, cx| {
-            if handle.max_offset().height > px(0.5) {
+            if handle.max_offset().height > px(SCROLL_EPSILON) {
                 let owner = owner.clone();
                 cx.defer(move |cx| { let _ = owner.update(cx, |_, cx| cx.notify()); });
             }
@@ -25,7 +29,7 @@ pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:
     let paint_handle=handle.clone();let press_handle=handle.clone();let key_handle=handle.clone();
     let paint_panel=panel.downgrade();let press_panel=panel.downgrade();let key_panel=panel.downgrade();let route_panel=panel.downgrade();
     let key_focus=focus.clone();let mouse_focus=focus.clone();let theme=t.clone();
-    let rail=div().id("history-vertical-scrollbar").absolute().right_0().top_0().bottom_0().w(px(10.)).track_focus(&focus).tab_stop(true)
+    let rail=div().id("history-vertical-scrollbar").absolute().right(px(-10.)).top_0().bottom_0().w(px(10.)).track_focus(&focus).tab_stop(true)
         .child(canvas(move|b,_,_|measured.set(b),move|b,_,w,cx|{
             let max=f32::from(paint_handle.max_offset().height).max(0.);
             if (max-maximum).abs()>0.5{let p=paint_panel.clone();cx.defer(move|cx|{let _=p.update(cx,|_,cx|cx.notify());});}

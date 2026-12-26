@@ -4,7 +4,9 @@ pub(crate) enum Kind {Idle,Active,Completion,Prepared,Notice}
 pub(crate) struct Feedback {pub kind:Kind,pub label:String,pub details:Option<String>}
 pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progress:bool,recent:&str)->Feedback {
     let kind=if active {Kind::Active} else if message.is_empty()||fm_settings::localization::has_prefix("专用样本", message)||fm_settings::localization::has_prefix("已就绪", message)||fm_settings::localization::has_prefix("隔离测试", message) {Kind::Idle}
-        else if is_clipboard_prepared(message) || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message) {Kind::Prepared}
+        else if is_clipboard_prepared(message)
+            || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message)
+            || fm_settings::localization::is_text("operation.permanent_delete_cancelled", message) {Kind::Prepared}
         else if terminal==Some(message) {Kind::Completion} else {Kind::Notice};
     let label=match kind {
         Kind::Idle|Kind::Completion=>recent.to_owned(),
@@ -33,6 +35,17 @@ pub(crate) fn display_file_errors(errors: &str) -> std::borrow::Cow<'_, str> {
         assert_eq!(result.kind,Kind::Completion);assert_eq!(result.label,"最近操作：复制 2 项 · 已完成");
         assert!(result.details.is_none());assert!(!result.label.contains("跳过 0"));
     }
+    #[test]
+    fn cancelling_permanent_delete_is_not_an_error_notice() {
+        for lang in fm_settings::localization::Language::ALL {
+            let text = fm_settings::localization::lookup(lang, "operation.permanent_delete_cancelled").unwrap();
+            let result = feedback(text, None, false, true, "older result");
+            assert_eq!(result.kind, Kind::Prepared);
+            assert_eq!(result.label, text);
+            assert!(result.details.is_none());
+        }
+    }
+
     #[test] fn new_failure_after_completion_keeps_exact_full_details() {
         let error=r"目标身份已变化
 E:\目标\报告.txt";
@@ -182,11 +195,27 @@ const TREE_LIMIT: &str = "tree exceeds 65536-entry safety budget; nothing silent
 const TREE_PATH_LIMIT: &str = "tree path/metadata budget reached; original retained, no truncation";
 const TREE_RECEIPT_LIMIT: &str = "tree receipt exceeds 2 MiB metadata budget; original retained";
 
+pub(crate) fn recycle_stage(progress: &fm_contracts::FileOperationProgress) -> Option<&'static str> {
+    use fm_operations::coordinator::{RECYCLE_CHECK, RECYCLE_VERIFY};
+    if progress.kind != fm_contracts::FileOperationKind::Recycle
+        || progress.status != fm_contracts::FileProgressStatus::Running
+    {
+        return None;
+    }
+    Some(fm_settings::localization::tr(match progress.phase.as_str() {
+        RECYCLE_CHECK => "operation.recycle.checking",
+        RECYCLE_VERIFY => "operation.recycle.verifying",
+        _ => return None,
+    }))
+}
+
 fn retained_key(error: &str) -> Option<&'static str> {
     Some(match error {
         TREE_LIMIT => "operation.history.tree_limit",
         TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
         RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
+        fm_platform_windows::direct_recycle::OVER_CAPACITY => "operation.recycle.too_large",
+        fm_platform_windows::direct_recycle::INSUFFICIENT_SPACE => "operation.recycle.no_space",
         "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
         "Reparse paths and ancestors require a separate transfer policy" | "Captured ancestor became a reparse point"
             | "reparse source/target rejected" => "operation.history.link_path",
@@ -208,12 +237,34 @@ pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
     ))
 }
 
+pub(crate) fn recycle_failure(
+    item: &fm_contracts::ItemReceipt,
+) -> Option<fm_application::operation_policy::RecycleFailure> {
+    use fm_application::operation_policy::RecycleFailure;
+    use fm_platform_windows::direct_recycle::{INSUFFICIENT_SPACE, OVER_CAPACITY};
+    let fm_contracts::ItemState::Failed(error) = &item.state else { return None };
+    if item.source_removed || item.destination.is_some() || item.undoable {
+        return None;
+    }
+    match error.as_str() {
+        OVER_CAPACITY => Some(RecycleFailure::TooLarge),
+        INSUFFICIENT_SPACE => Some(RecycleFailure::InsufficientSpace),
+        fm_platform_windows::mutations::RECYCLE_UNAVAILABLE => Some(RecycleFailure::Unavailable),
+        _ => None,
+    }
+}
+
+pub(crate) fn capacity_check(item: &fm_contracts::ItemReceipt) -> bool {
+    use fm_application::operation_policy::RecycleFailure;
+    matches!(recycle_failure(item), Some(RecycleFailure::TooLarge | RecycleFailure::InsufficientSpace))
+}
+
 pub(crate) fn permanent_delete_alternative(
     request: &fm_contracts::FileRequest,
     report: &fm_contracts::FileReport,
-) -> Option<fm_contracts::FileRequest> {
+) -> Option<(fm_contracts::FileRequest, fm_application::operation_policy::RecycleFailure)> {
+    use fm_application::operation_policy::RecycleFailure;
     use fm_contracts::{FileCommand, ItemState};
-    use fm_platform_windows::mutations::RECYCLE_UNAVAILABLE;
     if !matches!(request.command, FileCommand::Recycle)
         || !matches!(report.command, FileCommand::Recycle)
         || report.operation != request.captured.id
@@ -221,26 +272,45 @@ pub(crate) fn permanent_delete_alternative(
     {
         return None;
     }
+    let mut reason = None;
     let mut retry = request.clone();
     retry.command = FileCommand::DeletePermanent;
     retry.captured.sources.clear();
     for (index, (item, captured)) in report.items.iter().zip(&request.captured.sources).enumerate() {
         if item.item != index || item.source.as_ref() != Some(captured)
             || matches!(item.state, ItemState::OutcomeUnknown(_) | ItemState::Cancelled)
+            || matches!(item.state, ItemState::Complete) != item.source_removed
         {
             return None;
         }
-        if !item.source_removed && item.destination.is_none() && captured.id.object != 0
-            && matches!(&item.state, ItemState::Failed(error) if error == RECYCLE_UNAVAILABLE)
-        {
+        if let Some(failure) = recycle_failure(item) {
+            if captured.id.volume == 0 || captured.id.object == 0 {
+                return None;
+            }
+            reason = Some(match reason {
+                Some(previous) if previous != failure => RecycleFailure::Unavailable,
+                _ => failure,
+            });
             retry.captured.sources.push(captured.clone());
         }
     }
-    (!retry.captured.sources.is_empty()).then_some(retry)
+    Some((retry, reason?))
+}
+
+pub(crate) fn recycle_cancelled_cleanly(report: &fm_contracts::FileReport) -> bool {
+    use fm_contracts::{FileCommand, ItemState};
+    matches!(report.command, FileCommand::Recycle)
+        && report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled))
+        && report.items.iter().all(|item| match item.state {
+            ItemState::Complete => item.source_removed,
+            ItemState::Cancelled | ItemState::Skipped => !item.source_removed && item.destination.is_none(),
+            _ => capacity_check(item),
+        })
 }
 
 pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<String> {
     use fm_contracts::ItemState;
+    if recycle_cancelled_cleanly(report) { return Vec::new(); }
     let mut details = Vec::new();
     let mut streams = 0usize;
     for item in &report.items {
@@ -334,6 +404,82 @@ mod recycle_feedback_tests {
         assert!(recycle_attention_is_localized(&report, TREE_LIMIT));
         assert!(retained_message(&item(ItemState::Failed(TREE_LIMIT.into()), true)).is_none());
         assert!(retained_message(&item(ItemState::OutcomeUnknown(TREE_LIMIT.into()), false)).is_none());
+    }
+    #[test]
+    fn oversized_recycle_has_localized_retention_and_confirmation_messages() {
+        use fm_platform_windows::direct_recycle::OVER_CAPACITY;
+        use fm_settings::localization::{Language, lookup};
+        for lang in Language::ALL {
+            for key in [
+                "operation.recycle.too_large", "operation.recycle.checking", "operation.recycle.verifying",
+                "operation.recycle.no_space", "operation.recycle.confirm_one", "operation.recycle.confirm_many",
+                "operation.recycle.too_large_warning", "operation.recycle.space_warning",
+            ] {
+                assert!(lookup(lang, key).is_some(), "{lang:?} {key}");
+            }
+        }
+        let failed = item(ItemState::Failed(OVER_CAPACITY.into()), false);
+        assert!(!recycle_native_refusal(&failed));
+        let detail = retained_message(&failed).unwrap();
+        assert_eq!(detail, fm_settings::localization::tr("operation.recycle.too_large"));
+        let report = report(vec![failed]);
+        assert_eq!(recycle_error_details(&report), vec![detail]);
+        assert!(recycle_attention_is_localized(&report, OVER_CAPACITY));
+        assert!(retained_message(&item(ItemState::Failed(OVER_CAPACITY.into()), true)).is_none());
+        assert!(retained_message(&item(ItemState::OutcomeUnknown(OVER_CAPACITY.into()), false)).is_none());
+    }
+    #[test]
+    fn permanent_alternative_only_lists_the_failed_captured_items() {
+        use fm_application::operation_policy::RecycleFailure;
+        use fm_contracts::{CommandOrigin, FileId, FileRequest, LocatedFile, OperationIntent, OperationKind};
+        use fm_platform_windows::direct_recycle::{INSUFFICIENT_SPACE, OVER_CAPACITY};
+        let source = |object| LocatedFile {
+            id: FileId { volume: 1, object }, path: format!("C:/fixture/{object}").into(),
+        };
+        let request = FileRequest {
+            schema: fm_contracts::OPERATION_SCHEMA,
+            captured: OperationIntent {
+                id: 1, origin: CommandOrigin::Keyboard, kind: OperationKind::Copy,
+                sources: vec![source(1), source(2), source(3)], target: source(4),
+            },
+            command: FileCommand::Recycle,
+        };
+        let mut result = report(vec![
+            item(ItemState::Complete, true),
+            item(ItemState::Failed(OVER_CAPACITY.into()), false),
+            item(ItemState::Failed("access denied".into()), false),
+        ]);
+        for (i, row) in result.items.iter_mut().enumerate() {
+            row.item = i;
+            row.source = Some(request.captured.sources[i].clone());
+        }
+        let alternative = |r: &FileReport| permanent_delete_alternative(&request, r);
+        let (retry, failure) = alternative(&result).unwrap();
+        assert!(matches!(retry.command, FileCommand::DeletePermanent));
+        assert_eq!(retry.captured.sources, [source(2)]);
+        assert_eq!(failure, RecycleFailure::TooLarge);
+        result.items[1].state = ItemState::Failed(INSUFFICIENT_SPACE.into());
+        assert_eq!(alternative(&result).unwrap().1, RecycleFailure::InsufficientSpace);
+        result.items[2].state = ItemState::Failed(OVER_CAPACITY.into());
+        let (retry, failure) = alternative(&result).unwrap();
+        assert_eq!(retry.captured.sources, [source(2), source(3)]);
+        assert_eq!(failure, RecycleFailure::Unavailable);
+        result.items[2].state = ItemState::Cancelled;
+        assert!(alternative(&result).is_none());
+        assert!(recycle_cancelled_cleanly(&result));
+        assert!(recycle_error_details(&result).is_empty());
+        result.items[2].state = ItemState::OutcomeUnknown(OVER_CAPACITY.into());
+        assert!(alternative(&result).is_none());
+        assert!(!recycle_cancelled_cleanly(&result));
+        result.items[2].state = ItemState::Failed(fm_platform_windows::mutations::RECYCLE_ABORTED.into());
+        result.items[1].destination = Some(source(5));
+        assert!(alternative(&result).is_none());
+        result.items[1].destination = None;
+        result.items[1].source.as_mut().unwrap().id.object += 1;
+        assert!(alternative(&result).is_none());
+        result.items[1].source = Some(source(2));
+        result.operation += 1;
+        assert!(alternative(&result).is_none());
     }
     #[test]
     fn stream_failure_collapses_noisy_native_repetitions() {

@@ -135,6 +135,12 @@ pub(crate) fn type_icon(name: &str, directory: bool, side: f32, fallback: Shared
         move |w| Some(IconKey::for_name(&name, directory, side, w.scale_factor())))
 }
 
+pub(crate) fn location(location: fm_platform_windows::system_icons::ShellLocation, side: f32,
+    fallback: impl Fn() -> AnyElement + 'static) -> Img {
+    icon_source_with_fallback(side, fallback, None,
+        move |w| Some(IconKey::for_location(location.clone(), side, w.scale_factor())))
+}
+
 pub(crate) fn packaged_app(id: String, side: f32) -> Img {
     icon_source(side, super::bundled_icon_path("application.exe", false), None,
         move |w| IconKey::for_packaged_app(&id, side, w.scale_factor()))
@@ -165,6 +171,8 @@ fn entry_resource_key(entry: &fm_contracts::Entry, side: f32, scale: f32) -> Opt
     let stamp = (entry.size, entry.modified_ms);
     if ext.eq_ignore_ascii_case("lnk") {
         IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, scale)
+    } else if ext.eq_ignore_ascii_case("ico") {
+        IconKey::for_icon_file(file.path.clone(), file.id, stamp, side, scale)
     } else {
         IconKey::for_executable(file.path.clone(), file.id, Some(stamp), side, scale)
     }

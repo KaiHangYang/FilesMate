@@ -40,10 +40,11 @@ impl Browser {
     }
 
     pub(crate) fn main_sidebar_expanded_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
+        // A saved (or in-progress) expanded width should not stretch the icon rail.
+        if !density.sidebar_labels() { return chrome::sidebar_width(width, density); }
         let sidebar=&self.preferences.read(cx).prefs.sidebar;
         let normal=sidebar.width.map(f32::from).unwrap_or_else(|| {
             let base = chrome::sidebar_width(width, density);
-            if !density.sidebar_labels() { return base; }
             // Only grow the automatic rail. A dragged width remains the user's choice.
             let extra = (self.theme.read(cx).details_font_size - 14.).max(0.) * 15.;
             base.max((f32::from(fm_settings::sidebar::MIN_WIDTH) + extra).min(260.))
@@ -207,18 +208,27 @@ impl Browser {
         let pointer_focus = focus.clone();
         let row_height=presentation::metrics(&t).heading;
         let action_width=chrome::metrics(&t).control_height;
-        let save_status=(group==Group::Pins && density.sidebar_labels())
-            .then(|| self.render_reference_save_status("pin-save-status",cx));
-
-        let heading = chrome::group_heading(label,icon,None,density,&t).h(px(row_height)).line_height(px(row_height))
+        // Paint save feedback in the pin slot. The label and the disclosure never
+        // move when a write starts, fails or is acknowledged.
+        let leading = t.explorer && density.sidebar_labels();
+        let disclosure = || ui_style::glyph(
+            if collapsed { ui_catalog::Glyph::ChevronRight } else { ui_catalog::Glyph::ChevronDown },
+            chrome::ChromeRoles::CHEVRON, t.muted);
+        let heading = if group == Group::Pins && density.sidebar_labels() {
+            let idle = if leading { disclosure() } else { icon.render(&t, 16., t.muted) };
+            let badge = self.reference_save_badge("pin-save-status", Some(idle), cx);
+            presentation::heading_with_icon(label, badge, None, density, &t)
+        } else if leading {
+            presentation::heading_with_icon(label, disclosure().into_any_element(), None, density, &t)
+        } else {
+            chrome::group_heading(label, icon, None, density, &t)
+        };
+        let heading = heading.h(px(row_height)).line_height(px(row_height))
             .relative()
-            .when(density.sidebar_labels(),|d|d.pr(px(action_width + if save_status.is_some() { 24. } else { 0. })))
-            .when(density.sidebar_labels(), |d| d.child(div().absolute().right_0().top_0()
-                .w(px(action_width)).h(px(row_height)).flex().items_center().justify_center()
-                .child(ui_style::glyph(if collapsed { ui_catalog::Glyph::ChevronRight } else { ui_catalog::Glyph::ChevronDown },
-                    chrome::ChromeRoles::CHEVRON, t.muted))))
-            .when_some(save_status, |d,status|d.child(div().absolute().right(px(action_width)).top_0()
-                .h(px(row_height)).flex().items_center().child(status)));
+            .when(density.sidebar_labels() && !leading, |d| d.pr(px(action_width))
+                .child(div().absolute().right_0().top_0()
+                    .w(px(action_width)).h(px(row_height)).flex().items_center().justify_center()
+                    .child(disclosure())));
         let drag=GroupDrag {source:group,owner:cx.weak_entity(),order:self.visible_sidebar_groups(cx),label:label.into(),theme:self.theme.clone()};
         let button = div().id(("sidebar-disclosure",node)).flex_1().min_w_0().h(px(row_height)).min_h(px(row_height)).rounded(px(ui_style::Metrics::new(&t).row_radius))
             .text_size(px(presentation::metrics(&t).secondary)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.muted)).cursor_pointer()

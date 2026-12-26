@@ -183,7 +183,13 @@ impl OperationHub {
                     "outcome_unknown":effects.outcome_unknown}));
                 if global_notice {
                     // Request was consumed above; a later Closed cannot erase this failure.
-                    self.message=fm_settings::localization::format("系统菜单不可用：{message}", &[("message", format!("{}", message))]);
+                    self.message = if super::menu_is_closing(&message) {
+                        fm_settings::localization::tr(super::MENU_CLOSING).into()
+                    } else if message == fm_platform_windows::shell_menu::MENU_TIMEOUT {
+                        fm_settings::localization::tr("context.reason.windows_timeout").into()
+                    } else {
+                        fm_settings::localization::format("系统菜单不可用：{message}", &[("message", message.clone())])
+                    };
                 }
                 crate::debug_console::emit(
                     crate::debug_console::Category::Anomaly,

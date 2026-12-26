@@ -76,7 +76,7 @@ impl Browser {
     /// Browser Escape bindings must not cancel a directory behind an active menu.
     pub(crate) fn dismiss_context_popup(&mut self,cx:&mut Context<Self>)->bool {
         let popup=self.approved_chrome.popup.clone().or_else(||self.file_context.menu.clone());
-        if let Some(popup)=popup {popup.update(cx,|menu,cx|menu.escape(cx));true}else{false}
+        if let Some(popup)=popup {popup.update(cx,|menu,cx|menu.escape(cx));true}else{self.dismiss_pending_shell_menu(cx)}
     }
     pub(crate) fn set_chrome_menu_layout(&mut self, layout: crate::chrome_ui::model::RootLayout, cx: &mut Context<Self>) {
         if let Some(popup) = &self.approved_chrome.popup {
@@ -398,7 +398,7 @@ impl Browser {
             Item::heading(fm_settings::localization::tr("最近关闭")),
             Item::command(68100, fm_settings::localization::tr("重新打开关闭的标签页")).shortcut("Ctrl+Shift+T").enabled(s.can_reopen_closed_tab()),
         ]);
-        icons.insert(68100, Glyph::History.into());
+        icons.insert(68100, Glyph::ReopenTab.into());
         commands.insert(68100, Rc::new(|s, cx| s.reopen_closed_tab(cx)));
         s.open_chrome_menu(Model::plain(items), icons, commands, anchor, w, cx);
         s.approved_chrome.current_main=Some("tab-picker");

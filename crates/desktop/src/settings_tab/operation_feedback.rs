@@ -20,10 +20,11 @@ impl Browser {
         let mut feedback=operation_feedback_model::feedback(&hub.message,hub.terminal_message.as_deref(),hub.busy,
             self.preferences.read(cx).prefs.operations.show_progress,&recent);
         if matches!(feedback.kind, operation_feedback_model::Kind::Idle | operation_feedback_model::Kind::Completion)
-            && let Some(text) = self.tabs.get(self.active).and_then(|tab| tab.session_limit_notice())
-                .or_else(|| self.current_folder_size_notice(hub))
+            && let Some((text, details)) = self.tabs.get(self.active).and_then(|tab| tab.session_limit_notice())
+                .map(|label| (label, None)).or_else(|| self.current_folder_size_notice(hub))
         {
             feedback = operation_feedback_model::feedback(text, None, false, false, &recent);
+            if let Some(details) = details { feedback.details = Some(details.to_owned()); }
         }
         if self.drop_notice.visible && !self.native_drags.dragging()
             && self.preferences.read(cx).prefs.operations.show_progress
@@ -120,6 +121,16 @@ impl Browser {
         self.operations.update(cx, |hub, cx| {
             if let Some(pending) = hub.operation_policy.pending_delete() {
                 hub.operation_policy.cancel_delete();
+                if pending.recycle_failure.is_some() {
+                    hub.delete_feedback.cancel_choice(pending.operation);
+                    hub.history_ui_revision = hub.history_ui_revision.wrapping_add(1);
+                    if self.preferences.read(cx).prefs.operations.notify {
+                        hub.delete_feedback.settings_result(
+                            fm_settings::localization::tr("operation.permanent_delete_cancelled").into(),
+                            String::new(), false,
+                        );
+                    }
+                }
                 hub.message = fm_settings::localization::tr(if pending.permanent { "operation.permanent_delete_cancelled" }
                     else if pending.network_count > 0 { "operation.network_delete_cancelled" }
                     else { "已取消待确认的回收操作。" }).into();
@@ -147,11 +158,15 @@ impl Browser {
         let count = pending.files.len();
         let network = pending.network_count;
         let permanent = pending.permanent;
+        let failure = pending.recycle_failure;
         let t = self.theme.read(cx).clone();
-        let heading = format(if permanent { "operation.permanent_delete_confirm" }
+        let heading = format(if failure.is_some() {
+            if count == 1 { "operation.recycle.confirm_one" } else { "operation.recycle.confirm_many" }
+        } else if permanent { "operation.permanent_delete_confirm" }
             else if network > 0 { "operation.network_delete_confirm" }
             else { "将这 {} 个项目移入回收站？" }, &[("0", count.to_string())]);
-        let header = dialog::heading(heading, crate::ui_catalog::Glyph::Recycle, &t);
+        let header = semantic::element(dialog::heading(heading.clone(), crate::ui_catalog::Glyph::Recycle, &t),
+            53480, 1, Role::Label, heading, None, None, frame);
         let row_height = (t.details_font_size * 1.25 + 9.).ceil().max(26.);
         let row_frame = frame.clone();
         let row_theme = t.clone();
@@ -165,7 +180,14 @@ impl Browser {
                 semantic::element(row, 80000 + i as u64, 1, Role::Label, label, None, None, &row_frame)
             }).collect::<Vec<_>>()
         }).w_full().h(px(count.min(6) as f32 * row_height));
-        let explanation = if permanent {
+        let explanation = if let Some(reason) = failure {
+            use fm_application::operation_policy::RecycleFailure;
+            tr(match reason {
+                RecycleFailure::TooLarge => "operation.recycle.too_large_warning",
+                RecycleFailure::InsufficientSpace => "operation.recycle.space_warning",
+                RecycleFailure::Unavailable => "operation.permanent_delete_no_bin",
+            }).to_owned()
+        } else if permanent {
             tr(if self.preferences.read(cx).prefs.operations.permanent_delete {
                 "operation.direct_permanent_delete_help"
             } else {
@@ -179,7 +201,8 @@ impl Browser {
             format("operation.network_delete_mixed", &[("network", network.to_string()), ("local", (count - network).to_string())])
         };
         let body = div().flex().flex_col().gap(px(8.))
-            .child(dialog::subtitle(explanation, &t))
+            .child(semantic::element(dialog::subtitle(explanation.clone(), &t),
+                53481, 1, Role::Label, explanation, None, None, frame))
             .child(div().w_full().min_w_0().overflow_hidden()
                 .border_1().border_color(rgb(t.border)).rounded(px(ui_style::Metrics::new(&t).control_radius))
                 .child(files));
@@ -236,7 +259,9 @@ impl Browser {
         if !self.show_history || !self.file_history_visible(cx){return result;}
         let notification=self.operation_notification(cx);let t=self.theme.read(cx).clone();
         let design = crate::chrome_ui::metrics(&t);
-        let padding = crate::chrome_ui::popup_padding(&t);
+        // The rail lives in the outside gutter. Reserve the same inset on
+        // both sides and leave a little paint room below the last border.
+        let padding = crate::chrome_ui::popup_padding(&t).max(10.);
         let geometry=popup_geometry::Geometry::new(f32::from(window.viewport_size().width),f32::from(window.viewport_size().height),true,design.control_height,design.gap,padding);
         let panel = self.history_panel.read(cx);
         let (scroll, count, panel_focus, entry) = (panel.popup_scroll(), panel.record_count(), panel.focus_handle(cx), panel.popup_entry_id());
@@ -298,7 +323,7 @@ impl Browser {
                     .child(count.to_string()))
                 .child(div().flex_1()).child(clear).child(close))
             .child(div().relative().w_full().min_w_0().flex_none()
-              .child(div().id("operation-history-scroll").w_full().pr(px(12.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
+              .child(div().id("operation-history-scroll").w_full().pb(px(3.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
                 .overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(8.))
                 .children(self.render_transfer_requests(cx))
                 .child(self.history_panel.clone()))

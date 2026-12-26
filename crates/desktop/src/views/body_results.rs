@@ -211,7 +211,7 @@ impl Browser {
 
     fn body_file_tile(&mut self, body:&Entity<ContentView>,hit:Hit,i:usize,base:Geometry,g:Geometry,limit:usize,extra:f32,layout:&columns::Layout,
         frame:&semantic::Frame, controls: &NameHit, cx:&mut Context<Self>) -> AnyElement {
-        let mut t=self.view_presentation_theme(cx);
+        let t=self.view_presentation_theme(cx);
         let state=body.read(cx);
         let ticket=state.ticket();
         let mode=state.mode();
@@ -244,7 +244,7 @@ impl Browser {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{if matches!(e.keystroke.key.as_str(),"enter"|"space"){keyboard(s,cx);cx.stop_propagation();}}))
                 .on_click(cx.listener(move|s,_,_,cx|{action(s,cx);cx.stop_propagation();}));
-            actions=actions.child(semantic::element(el,aid,node,fm_platform_windows::accessibility::Role::Button,label,
+            actions=actions.child(semantic::element(el,aid,node,fm_platform_windows::accessibility::Role::Button,fm_settings::localization::tr(label),
                 Some(semantic::Route::Button{key:"body-result-action",run}),Some(control),frame));
         }
         let regular=presentation::row_frame(base,layout).w_full().child(regular);
@@ -289,7 +289,6 @@ impl Browser {
         let v=body.downgrade();
         let label=hit.entry.name.clone();
         let prefs = self.preferences.read(cx);
-        if selected && prefs.uses_explorer_dark_colors(&t) { t.selected = 0x505050; }
         let item = NameHit::default();
         let middle_region = item.clone();
         let folder_tab = ContentView::folder_tab_action(body, &hit, cx);

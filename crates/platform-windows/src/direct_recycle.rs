@@ -38,6 +38,11 @@ use windows::{
     core::{HSTRING, Owned, PWSTR},
 };
 
+/// Measured capacity failures leave the original in place and grant no delete authority.
+pub const OVER_CAPACITY: &str = "item exceeds configured Recycle Bin capacity; original retained";
+
+pub const INSUFFICIENT_SPACE: &str = "insufficient remaining Recycle Bin space; original retained";
+
 const FORMAT_VERSION: u64 = 2;
 const EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
 const REPARSE: u32 = 0x400;
@@ -104,7 +109,15 @@ impl Drop for CreatedRecord {
 impl Candidate {
     /// All probes before this returns are read-only. A declined item may use the Shell.
     pub fn prepare(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
-        let prepared = (|| -> io::Result<Self> {
+        // Unknown limits and unsupported probes can still use Shell. A known
+        // shortfall must return to the user before any irreversible operation.
+        enum Probe {
+            Ready(Candidate),
+            TooLarge,
+            NoRoom,
+        }
+        let prepared = (|| -> io::Result<Probe> {
+            cancelled(cancel)?;
             let path = dos(&source.path).ok_or_else(unsupported)?;
             if in_bin(&path) {
                 return Err(unsupported());
@@ -121,13 +134,6 @@ impl Candidate {
                 return Err(unsupported());
             }
             let max = capacity(&volume.guid)?;
-            let bin = Bin::open(&root)?;
-            if bin.file.id.volume != source.id.volume {
-                return Err(unsupported());
-            }
-            let remaining = max
-                .checked_sub(usage::bytes(&bin, cancel)?)
-                .ok_or_else(unsupported)?;
             let lease = mutations::mutation_lease(&source.path)?;
             let facts = source_snapshot::read(&lease)?;
             if facts.id != source.id
@@ -138,23 +144,33 @@ impl Candidate {
             }
             let directory = facts.attributes & 0x10 != 0;
             let size = if directory && facts.attributes & REPARSE == 0 {
-                tree_size(&source.path, remaining, cancel)?
+                tree_size(&source.path, max, cancel)?
             } else {
-                facts.bytes
+                within_capacity(0, facts.bytes, max)
             };
-            if size > remaining {
+            cancelled(cancel)?;
+            let Some(size) = size else { return Ok(Probe::TooLarge) };
+            let bin = Bin::open(&root)?;
+            if bin.file.id.volume != source.id.volume {
                 return Err(unsupported());
             }
-            Ok(Self {
+            let used = usage::bytes(&bin, cancel)?;
+            cancelled(cancel)?;
+            if within_capacity(used, size, max).is_none() {
+                return Ok(Probe::NoRoom);
+            }
+            Ok(Probe::Ready(Self {
                 source: source.clone(),
                 lease,
                 bin,
                 size,
                 directory,
-            })
+            }))
         })();
         match prepared {
-            Ok(value) => Ok(Some(value)),
+            Ok(Probe::Ready(value)) => Ok(Some(value)),
+            Ok(Probe::TooLarge) => Err(io::Error::new(io::ErrorKind::FileTooLarge, OVER_CAPACITY)),
+            Ok(Probe::NoRoom) => Err(io::Error::new(io::ErrorKind::StorageFull, INSUFFICIENT_SPACE)),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
             Err(_) => Ok(None),
         }
@@ -422,7 +438,11 @@ fn directory_lease(path: &Path, denied: u32) -> io::Result<File> {
     Ok(file)
 }
 
-fn tree_size(root: &Path, remaining: u64, cancel: &Cancel) -> io::Result<u64> {
+fn within_capacity(total: u64, bytes: u64, maximum: u64) -> Option<u64> {
+    total.checked_add(bytes).filter(|&size| size <= maximum)
+}
+
+fn tree_size(root: &Path, maximum: u64, cancel: &Cancel) -> io::Result<Option<u64>> {
     let mut stack = vec![(fs::read_dir(root)?, None::<File>)];
     let mut total = 0u64;
     while let Some((entries, _)) = stack.last_mut() {
@@ -449,12 +469,49 @@ fn tree_size(root: &Path, remaining: u64, cancel: &Cancel) -> io::Result<u64> {
             stack.push((fs::read_dir(path)?, Some(lease)));
             continue;
         }
-        total = total
-            .checked_add(meta.len())
-            .filter(|n| *n <= remaining)
-            .ok_or_else(unsupported)?;
+        let Some(next) = within_capacity(total, meta.len(), maximum) else {
+            return Ok(None);
+        };
+        total = next;
     }
-    Ok(total)
+    Ok(Some(total))
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_counts_the_whole_item_without_wrapping() {
+        let gib = 1u64 << 30;
+        assert_eq!(within_capacity(0, 0, 1), Some(0));
+        assert_eq!(within_capacity(30 * gib, 70 * gib, 100 * gib), Some(100 * gib));
+        assert_eq!(within_capacity(30 * gib, 70 * gib + 1, 100 * gib), None);
+        assert_eq!(within_capacity(0, 128 * gib, 100 * gib), None);
+        assert_eq!(within_capacity(u64::MAX, 1, u64::MAX), None);
+        assert_eq!(within_capacity(101, 1, 100), None);
+        assert_eq!(within_capacity(100, 1, 100), None);
+        assert_eq!(within_capacity(99, 1, 100), Some(100));
+    }
+
+    #[test]
+    fn capacity_walk_counts_nested_files_and_distinguishes_cancellation() {
+        let root = std::env::temp_dir().join(format!("fm-capacity-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let nested = root.join("sub");
+        fs::create_dir(&nested).unwrap();
+        fs::write(root.join("a"), b"abc").unwrap();
+        fs::write(nested.join("b"), b"1234").unwrap();
+        let cancel = Cancel::default();
+        assert_eq!(tree_size(&root, 7, &cancel).unwrap(), Some(7));
+        assert_eq!(tree_size(&root, 6, &cancel).unwrap(), None);
+        cancel.cancel();
+        assert_eq!(tree_size(&root, 6, &cancel).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        fs::remove_file(nested.join("b")).unwrap();
+        fs::remove_file(root.join("a")).unwrap();
+        fs::remove_dir(nested).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }
 
 fn unsupported() -> io::Error {

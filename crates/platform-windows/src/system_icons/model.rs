@@ -15,7 +15,15 @@ pub(crate) struct IconFile {
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ShellLocation {
+    Home, Computer, Desktop, Downloads, Documents, Pictures, Music, Videos,
+    RecycleBin, Drive, SystemDrive, NetworkDrive,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IconKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) location: Option<ShellLocation>,
     pub directory: bool,
     pub extension: String,
     pub pixels: u16,
@@ -25,7 +33,7 @@ pub struct IconKey {
 }
 impl IconKey {
     pub fn is_resource(&self) -> bool {
-        self.file.is_some() || self.packaged.is_some()
+        self.file.is_some() || self.packaged.is_some() || self.location.is_some()
     }
     pub fn for_name(name: &str, directory: bool, logical_edge: f32, scale: f32) -> Self {
         let wanted = if logical_edge.is_finite() && scale.is_finite() && logical_edge > 0. && scale > 0. {
@@ -57,7 +65,13 @@ impl IconKey {
             pixels,
             file:None,
             packaged: None,
+            location: None,
         }
+    }
+    pub fn for_location(location: ShellLocation, logical_edge: f32, scale: f32) -> Self {
+        let mut key = Self::for_name("", false, logical_edge, scale);
+        key.location = Some(location);
+        key
     }
     pub fn for_packaged_app(id: &str, logical_edge: f32, scale: f32) -> Option<Self> {
         let mut key = Self::for_name("", false, logical_edge, scale);
@@ -69,6 +83,12 @@ impl IconKey {
         let mut key=Self::for_name("application.exe",false,logical_edge,scale);
         key.file=Some(IconFile{path,id,stamp});
         key.validate().ok().map(|_|key)
+    }
+    pub fn for_icon_file(path: PathBuf, id: FileId, stamp: (u64, u64),
+        logical_edge: f32, scale: f32) -> Option<Self> {
+        let mut key = Self::for_name("image.ico", false, logical_edge, scale);
+        key.file = Some(IconFile { path, id, stamp: Some(stamp) });
+        key.validate().ok().map(|_| key)
     }
     pub fn for_application_shortcut(path:PathBuf,id:FileId,stamp:(u64,u64),
         logical_edge:f32,scale:f32) -> Option<Self> {
@@ -88,6 +108,10 @@ impl IconKey {
         {
             return Err(io::Error::other("Invalid system icon key"));
         }
+        if self.location.is_some() && (self.directory || !self.extension.is_empty()
+            || self.file.is_some() || self.packaged.is_some()) {
+            return Err(io::Error::other("Invalid Shell location icon request"));
+        }
         if let Some(id) = &self.packaged {
             if self.file.is_some() || self.directory || !self.extension.is_empty()
                 || !crate::program_catalog::packaged::valid_id(id)
@@ -97,8 +121,8 @@ impl IconKey {
         }
         if let Some(file)=&self.file {
             let path=&file.path;
-            if self.directory || !matches!(self.extension.as_str(),"exe"|"lnk")
-                || (self.extension=="lnk" && file.stamp.is_none())
+            if self.directory || !matches!(self.extension.as_str(),"exe"|"lnk"|"ico")
+                || (self.extension!="exe" && file.stamp.is_none())
                 || file.id.volume==0 || file.id.object==0
                 || !path.is_absolute()
                 || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
@@ -113,11 +137,40 @@ impl IconKey {
     }
 }
 
+/// Windows sometimes upscales a 16px entry even if a 256px entry is present.
+/// Request the smallest square frame that covers the output, then downsample.
+/// When all frames are smaller, let Windows fit the largest to the output.
+pub(super) fn ico_load_edge(entries: &[u8], edge: u16) -> u16 {
+    entries.chunks_exact(16)
+        .filter(|entry| entry[0] == entry[1])
+        .map(|entry| if entry[0] == 0 { 256 } else { u16::from(entry[0]) })
+        .filter(|size| *size >= edge)
+        .min()
+        .unwrap_or(edge)
+}
+
 /// Straight-alpha BGRA, matching GPUI's image decoder (which unpremultiplies SVGs).
 pub struct Pixels {
     pub edge: u16,
     pub bgra: Vec<u8>,
 }
+impl Pixels {
+    /// A provider without jumbo artwork may place a 48 px icon at (0, 0)
+    /// in a transparent 256 px image list cell. Check only association frames.
+    pub fn has_jumbo_padding(&self) -> bool {
+        let edge = usize::from(self.edge);
+        if edge <= 48 || self.bgra.len() != edge * edge * 4 { return false; }
+        let corner = edge.div_ceil(4);
+        let mut visible = false;
+        for (i, pixel) in self.bgra.chunks_exact(4).enumerate() {
+            if pixel[3] == 0 { continue; }
+            if i / edge >= corner || i % edge >= corner { return false; }
+            visible = true;
+        }
+        visible
+    }
+}
+
 pub(crate) fn decode(frame: &[u8], key: &IconKey) -> io::Result<Pixels> {
     key.validate()?;
     if frame.len() < HEADER || frame[..8] != MAGIC || frame[10..12] != [0, 0] {

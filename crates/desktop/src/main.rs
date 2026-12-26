@@ -137,6 +137,7 @@ mod settings_tab;
 mod shortcuts;
 mod shared_preferences;
 mod pane_commands;
+mod pending_captures;
 #[cfg(feature="experimental-compact-index")]
 mod pane_dispatch;
 #[cfg(feature="experimental-compact-index")]
@@ -444,13 +445,32 @@ impl OperationHub {
         self.delete_feedback.finish(&report, submitted_request.as_ref(),
             operation_preferences_host::snapshot(cx).operations.notify);
         self.history = Some(history);
-        if self.settings_delete_available()
+        // Only a local interactive request can offer a separate irreversible action.
+        // A recycle approval (especially one from MCP) never authorizes deletion.
+        if !from_mcp && attachment_staging.is_none() && self.pending_elevation.is_none()
+            && self.settings_delete_available()
             && self.operation_policy.pending_delete_operation().is_none()
             && let Some(request) = &submitted_request
-            && let Some(mut alternative) = operation_feedback_model::permanent_delete_alternative(request, &report)
+            && let Some((mut alternative, reason)) = operation_feedback_model::permanent_delete_alternative(request, &report)
         {
-            alternative.captured.id = next();
-            self.request(alternative, cx);
+            let confirmation = next();
+            alternative.captured.id = confirmation;
+            let gate = &mut self.operation_policy;
+            if let Err(error) = gate.apply(operation_preferences_host::snapshot(cx))
+                .and_then(|()| gate.offer_permanent_delete(alternative, reason))
+            {
+                record(serde_json::json!({"event":"permanent_delete_offer_rejected","error":error}));
+            } else if let Some(history) = &self.history
+                && self.delete_feedback.offered_delete(&report, confirmation, &history.recent)
+            {
+                self.message.clear();
+                self.terminal_message = None;
+                if self.operation_effects.as_ref().is_some_and(|effects| effects.operation == report.operation) {
+                    self.take_operation_notification();
+                }
+            }
+            self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+            cx.notify();
         }
     }
 
@@ -1307,7 +1327,7 @@ struct Browser {
     drop_notice: external_drag::DropNotice,
     directory_marquee: directory_marquee::State,
     recycle_input: host_recycle_page::interaction::State,
-    pending_operations: std::collections::HashMap<u64, CapturedAction>,
+    pending_operations: pending_captures::PendingCaptures,
     waiting_file_paste: Option<clipboard_transfer::WaitingPaste>,
     pending_drag_claims: std::collections::HashMap<u64,host_collection::bridge::DropClaim>,
     pending_folder_drop: Option<folder_drop_selection::Pending>,
@@ -2865,13 +2885,15 @@ impl Browser {
         remember:bool,expected:Option<FileId>,child:Option<LocatedFile>,cx:&mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         let experimental_adopting=self.experimental_adopting(index);
-        debug_console::emit(
-            debug_console::Category::Directory,
-            "dir.navigate",
-            fm_settings::localization::format("切换到目录：{}", &[("0", (path.display()).to_string())]),
-            format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
-            Some(path.display().to_string()),
-        );
+        if debug_console::is_debug_mode() {
+            debug_console::emit(
+                debug_console::Category::Directory,
+                "dir.navigate",
+                fm_settings::localization::format("切换到目录：{}", &[("0", (path.display()).to_string())]),
+                format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
+                Some(path.display().to_string()),
+            );
+        }
         let _timing=fm_contracts::directory_timing::Span::new("ui_navigation_prepare",&path);
         self.operations.update(cx, |h, _| h.navigation_intents.navigated(self.tabs[index].session.id));
         if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_navigation_event",&path,serde_json::json!({"session":self.tabs[index].session.id}));}
@@ -2938,7 +2960,7 @@ impl Browser {
         if let Some(frame) = &mut self.tabs[index].navigation_frame {
             frame.pending_view = None;
         }
-        if let Some(frame) = &self.tabs[index].navigation_frame {
+        if record_enabled() && let Some(frame) = &self.tabs[index].navigation_frame {
             record(serde_json::json!({"event":"directory_navigation_retained","session":self.tabs[index].session.id,
                 "source":frame.source,"target":path,"cached_rows":self.tabs[index].cache.len(),"interactive":false}));
         }
@@ -3343,6 +3365,7 @@ impl Browser {
     }
 
     fn drain(&mut self, cx: &mut Context<Self>) {
+        self.expire_pending_captures(cx);
         let opening_directory = self.tabs.get(self.active)
             .is_some_and(|tab| tab.navigation_frame.is_some());
         self.poll_directory_startup(cx);
@@ -3672,7 +3695,11 @@ impl Browser {
             {
                 if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_capture_received",std::path::Path::new(""),serde_json::json!({"ticket":ticket,"request":request,"ok":result.is_ok()}));}
                 let source_claim=self.pending_drag_claims.remove(&request);
-                if let Some(action) = self.pending_operations.remove(&request) {
+                if let Some((action, expired)) = self.pending_operations.take_at(request, Instant::now()) {
+                    if expired {
+                        self.capture_timed_out(request, action, cx);
+                        continue;
+                    }
                     if source_claim.is_some_and(|claim|!claim.valid()) {
                         self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);continue;
                     }
@@ -3730,26 +3757,7 @@ impl Browser {
                             CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Ok(files), cx),
                             CapturedAction::Clipboard(_) => {}
                         },
-                        Err(e) => {
-                            match action {
-                                CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Err(e), cx),
-                                CapturedAction::System(request,_,_)=>{
-                                    self.operations.update(cx,|hub,_|hub.navigation_intents.failed_new_tab(request.session,request.id));
-                                    if !self.is_primary && request.command == SystemCommand::Open {
-                                        host_search::report_quick_open_result(request.session, request.id, Err(e.clone()), cx);
-                                    }
-                                    self.operation_error(e,cx);
-                                },
-                                CapturedAction::NativeDrag(binding) => self.native_drag_capture_failed(binding, e, cx),
-                                CapturedAction::Execute(r) if matches!(r.command,FileCommand::Recycle) => {
-                                    self.operations.update(cx,|hub,cx|{hub.delete_feedback.error(r.captured.id,e.clone());hub.message=e;cx.notify();});
-                                }
-                                CapturedAction::Properties(capture)=>self.failed_properties(capture,e,cx),
-                                CapturedAction::ContextMenu(binding)=>self.failed_file_context_capture(binding,e,cx),
-                                CapturedAction::ContextMenuAuthorize{..}=>{self.close_file_context(cx);self.operation_error(e,cx);},
-                                _=>self.operation_error(e,cx),
-                            }
-                        },
+                        Err(e) => self.capture_failed(action, e, cx),
                     }
                 }
                 continue;
@@ -3833,7 +3841,9 @@ impl Browser {
                     }
                     if let Some(view)=t.view.as_mut(){view.metadata=status;view.selection_size=selection_size;}
                     ui_perf.logging();
-                    record(serde_json::json!({"event":"directory_metadata","ticket":ticket,"revision":revision,"applied":applied,"pending":status.pending,"failed":status.failed,"cache_rows":t.cache.len()}));
+                    if record_enabled() {
+                        record(serde_json::json!({"event":"directory_metadata","ticket":ticket,"revision":revision,"applied":applied,"pending":status.pending,"failed":status.failed,"cache_rows":t.cache.len()}));
+                    }
                     if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_metadata_received",&t.session.directory,serde_json::json!({"ticket":ticket,"applied":applied,"pending":status.pending,"failed":status.failed}));}
                     ui_perf.apply();
                     self.accessibility_epoch+=1;dirty=true;
@@ -3931,6 +3941,13 @@ impl Browser {
                     // A real accepted View permanently ends initial-navigation permission.
                     t.initial_navigation=None;
                     let selection_epoch_changed=t.view.as_ref().is_none_or(|old|old.ticket!=v.ticket||old.revision!=v.revision||old.query_generation!=v.query_generation||old.selection_revision!=v.selection_revision||old.cache_epoch!=v.cache_epoch);
+                    if matches!(v.state, LoadState::Complete | LoadState::Empty | LoadState::Partial(_))
+                        && (v.rows >= 4096 || t.view.as_ref().is_some_and(|old| old.rows >= 4096))
+                        && t.view.as_ref().is_none_or(|old| old.ticket != v.ticket
+                            || old.revision != v.revision || matches!(old.state, LoadState::Loading | LoadState::Unknown))
+                    {
+                        app_lifecycle::schedule_heap_release(cx);
+                    }
                     let preserve_unsent_anchor = t.preserve_unsent_refresh_anchor(&v);
                     let provisional_rows = t.cache.values().any(|row| row.id.0 < 0);
                     #[cfg(windows)]
@@ -3961,8 +3978,10 @@ impl Browser {
                         {
                             t.fractional_offset = saved.ratio * t.geometry.band_height;
                         }
-                        record(serde_json::json!({"event":"directory_navigation_committed","ticket":ticket,
-                            "source":frame.source,"target":t.session.directory,"rows":v.rows,"state":v.state}));
+                        if record_enabled() {
+                            record(serde_json::json!({"event":"directory_navigation_committed","ticket":ticket,
+                                "source":frame.source,"target":t.session.directory,"rows":v.rows,"state":v.state}));
+                        }
                     }
                     t.navigation_expected = None;
                     t.unavailable = false;
@@ -3999,12 +4018,9 @@ impl Browser {
                     t.offset = t.options.query_offset;
                     let prev_rows = t.view.as_ref().map_or(0, |old| old.rows);
                     let prev_cache = t.cache.len();
-                    let prev_state_str = t.view.as_ref().map(|old| format!("{:?}", old.state));
                     let next_rows = v.rows;
                     let next_incoming_cached = v.cached_rows.len();
                     let next_revision = v.revision;
-                    let next_state_str = format!("{:?}", v.state);
-                    let dir_display = t.session.directory.display().to_string();
                     if provisional_rows { t.cache.clear(); }
                     let (replaced, incoming) = v.take_cached_rows(t.view.as_ref(), &mut t.cache);
                     if provisional_rows || replaced {
@@ -4012,30 +4028,34 @@ impl Browser {
                         t.pending_pages_since = None;
                     }
                     let after_cache = t.cache.len();
-                    if next_rows > 0 && after_cache == 0 {
-                        debug_console::emit(
-                            debug_console::Category::Anomaly,
-                            "anomaly.view_empty_cache",
-                            fm_settings::localization::format("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏", &[("next_rows", next_rows.to_string())]),
-                            format!(
-                                "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
-                            ),
-                            Some(dir_display),
-                        );
-                    } else if prev_rows != next_rows
-                        || prev_state_str.as_deref() != Some(next_state_str.as_str())
-                        || (prev_cache > 0 && after_cache == 0)
-                    {
-                        debug_console::emit(
-                            debug_console::Category::Directory,
-                            "dir.view",
-                            fm_settings::localization::format("目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）", &[("0", (next_rows).to_string()), ("prev_cache", prev_cache.to_string()), ("after_cache", after_cache.to_string()), ("next_state_str", next_state_str.to_string())]),
-                            format!(
-                                "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
-                                v.ticket.session, v.ticket.generation, v.query_generation
-                            ),
-                            Some(dir_display),
-                        );
+                    if debug_console::is_debug_mode() {
+                        let next_state_str = format!("{:?}", v.state);
+                        let dir_display = t.session.directory.display().to_string();
+                        if next_rows > 0 && after_cache == 0 {
+                            debug_console::emit(
+                                debug_console::Category::Anomaly,
+                                "anomaly.view_empty_cache",
+                                fm_settings::localization::format("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏", &[("next_rows", next_rows.to_string())]),
+                                format!(
+                                    "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
+                                ),
+                                Some(dir_display),
+                            );
+                        } else if prev_rows != next_rows
+                            || t.view.as_ref().is_none_or(|old| old.state != v.state)
+                            || (prev_cache > 0 && after_cache == 0)
+                        {
+                            debug_console::emit(
+                                debug_console::Category::Directory,
+                                "dir.view",
+                                fm_settings::localization::format("目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）", &[("0", (next_rows).to_string()), ("prev_cache", prev_cache.to_string()), ("after_cache", after_cache.to_string()), ("next_state_str", next_state_str.to_string())]),
+                                format!(
+                                    "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
+                                    v.ticket.session, v.ticket.generation, v.query_generation
+                                ),
+                                Some(dir_display),
+                            );
+                        }
                     }
                     if !self.is_primary {
                         self.quick_folder.content.names_applied(v.query_generation, next_incoming_cached);
@@ -6718,35 +6738,44 @@ impl Render for Browser {
             let field_width = (measure(&field.read(cx).buffer.text) + 16.).clamp(100., 180.);
             Some((index, position, field.clone(), field_width))
         });
+        let advanced_tabs = self.top_tabs_enabled(cx);
         let mut presentations = self.tabs.iter().enumerate().map(|(index, tab)| {
             let pane_labels = workspace_host::group_labels(tab, cx);
             let mut label = tab.strip_label(cx);
             let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
-            let pane_titles = pane_labels.iter().map(|(name, selected)| {
-                let text = ui_elided_label::limit_tab_title(name, title_limit).into_owned();
-                // The same slot fits the caption, its insets and the hover-close button.
-                let width = (measure(&text) + 28.).max(52.);
+            let pane_titles = pane_labels.iter().enumerate().map(|(position, (name, selected))| {
+                let text = ui_elided_label::split_tab_title(name, title_limit, position, pane_labels.len()).into_owned();
+                let width = chrome_ui::pane_caption_width(ui_elided_label::tab_title_width(
+                    &text, chrome_ui::TAB_TITLE_SIZE,
+                    Font { weight: FontWeight::SEMIBOLD, ..tab_font.clone() }, rgb(t.text).into(), w));
                 chrome_ui::PaneTabCaption { text, selected: *selected, width }
             }).collect::<Vec<_>>();
             let width = if let Some((_, position, _, field_width)) = editing.as_ref().filter(|(at, ..)| *at == index) {
                 let siblings = pane_titles.iter().enumerate().filter(|(pane, _)| pane != position)
                     .map(|(_, caption)| caption.width).sum::<f32>();
-                chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28. + siblings
+                if pane_titles.is_empty() {
+                    chrome_ui::tab_caption_width(*field_width, show_tab_icons) + 28.
+                } else {
+                    chrome_ui::PANE_EDIT_RESERVE + field_width + siblings
+                }
             } else if pane_titles.is_empty() {
                 chrome_ui::tab_caption_width(measure(&display), show_tab_icons)
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
-                let segments = pane_titles.iter().map(|caption| caption.width).sum::<f32>();
-                let pin = if tab.top_pinned { chrome_ui::ChromeRoles::TAB_CLOSE_SLOT } else { 0. };
-                segments + 26. + chrome_ui::tab_icon_advance(show_tab_icons) + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
+                chrome_ui::pane_group_width(&pane_titles, advanced_tabs && tab.top_pinned)
             };
             (label, display, pane_labels, pane_titles, width)
         }).collect::<Vec<_>>();
         let editor_index = editing.as_ref().map(|(index, ..)| *index);
         let priority = editor_index.or_else(|| (!presentations[self.active].3.is_empty()).then_some(self.active));
         let fitted = tab_plan.fit_with_priority(presentations.iter().map(|(_, _, _, panes, width)| (*width, panes.len())), priority);
-        for ((_, _, _, _, width), fitted_width) in presentations.iter_mut().zip(fitted) {
+        for (index, ((_, _, _, group, width), fitted_width)) in presentations.iter_mut().zip(fitted).enumerate() {
             *width = fitted_width;
+            if group.is_empty() { continue; }
+            let edit = editing.as_ref().filter(|(at, ..)| *at == index)
+                .map(|(_, position, _, field_width)| (*position, *field_width));
+            let reserve = if edit.is_some() { chrome_ui::PANE_EDIT_RESERVE } else { 0. };
+            chrome_ui::fit_pane_captions(group, fitted_width - reserve, edit);
         }
         let tab_widths = self.tabs.iter().zip(&presentations)
             .map(|(tab, (_, _, _, _, width))| (tab.session.id, *width))
@@ -6784,7 +6813,6 @@ impl Render for Browser {
                 });
             });
         }
-        let advanced_tabs = self.top_tabs_enabled(cx);
         let tab_items = self.tabs.iter().zip(presentations).enumerate().map(|(i, (tab, presentation))| {
                         let is_directory = tab.kind == TabKind::Directory;
                         let target = tab.session.directory.clone();
@@ -6799,10 +6827,11 @@ impl Render for Browser {
                         // with the same allocation also used by the drag preview.
                         let tab_width = chrome_ui::adaptive_tab_input_width(face_width, active);
                         let drive_letter = is_directory.then(|| chrome_ui::drive_identity::root_letter(&target)).flatten();
+                        let show_icon = show_tab_icons && pane_labels.is_empty();
                         let drag_preview = navigation::TabDragPreview {
                             label: if pane_titles.is_empty() { display.clone() } else {
                                 pane_titles.iter().map(|caption| caption.text.as_str()).collect::<Vec<_>>().join(" · ")
-                            }, kind: tab.kind, drive_letter, show_icon: show_tab_icons, active, width: tab_width,
+                            }, kind: tab.kind, drive_letter, show_icon, active, width: tab_width,
                             show_separator: i + 1 != self.active, theme: t.clone(),pick_x:0.,
                             #[cfg(windows)]
                             pick_y: 0.,
@@ -6819,14 +6848,13 @@ impl Render for Browser {
                         } else {
                             tab_divider.clone().with_lift(self.approved_chrome.tab_turn.lift(tab_session, tab_motion_at))
                         };
-                        let icon = show_tab_icons.then(|| if pane_labels.is_empty() {
-                            navigation::tab_icon_slot(tab.kind, drive_letter, &t)
-                        } else {
-                            chrome_ui::Icon::PaneLayout(tab.panes.model.geometry.layout.diagram())
-                                .render(&t, 14., if active { t.accent } else { t.muted }).into_any_element()
+                        let icon = show_icon.then(|| {
+                            let folder = (is_directory && ui_icons::locations::enabled(&t))
+                                .then(|| known_folder_labels::known_folder(&target)).flatten();
+                            navigation::tab_location_slot(tab.kind, drive_letter, folder, &t)
                         });
                         let pinned = advanced_tabs && tab.top_pinned;
-                        let close = if pinned {
+                        let close = if pinned && pane_labels.is_empty() {
                             div().size(px(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT)).flex_shrink_0()
                                 .flex().items_center().justify_center()
                                 .child(ui_style::glyph(ui_catalog::Glyph::Pin, 12., t.accent))
@@ -6843,11 +6871,11 @@ impl Render for Browser {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
                         let hover_progress = self.tab_hover_progress(tab_session);
-                        if let Some((_, position, input, field_width)) = editing.as_ref().filter(|(index, ..)| *index == i) {
+                        if let Some((_, position, input, _)) = editing.as_ref().filter(|(index, ..)| *index == i) {
                             let input_id = input.entity_id();
                             let (field, actions) = self.tab_name_editor(input, &frame, cx);
                             let face = chrome_ui::editing_tab_in_strip(("tab", tab_session), display, icon, actions,
-                                active, tab_width, &t, face_divider, i + 1 != self.active, &pane_titles, *position, *field_width, field)
+                                active, tab_width, &t, face_divider, i + 1 != self.active, &pane_titles, *position, field)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_action(cx.listener(move |s, _: &CancelTask, _, cx| {
                                     s.finish_top_tab_rename(input_id, false, cx);
@@ -7879,9 +7907,7 @@ impl Render for Browser {
         let inspector = workspace_host::render_inspector(self,w,&frame,cx);
         let inspector = self.render_remote_drawer_or_inspector(inspector, w, cx);
         let status_bar = chrome_ui::status_with_content(status_content, status_actions.into_any_element(), &t)
-            .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
-                bar.bg(crate::ui_style::surface(&t, t.panel))
-            });
+            .when(t.explorer, |bar| bar.bg(ui_style::surface(&t, t.raised)));
         let (bookmarks_slot, status_slot) = if self.is_picker() {
             (div().into_any_element(), self.render_picker_footer(&t, &frame, w, cx))
         } else {
@@ -8045,7 +8071,8 @@ impl Render for Browser {
                         s.new_item(true, cx);
                     }
                 }))
-                .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, _| {
+                .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                    s.dismiss_pending_shell_menu(cx);
                     if let Some(paste) = &mut s.workspace_policy.pasted { paste.cancel_rename(); }
                     s.item_interaction.pointer_down();
                     if event.button != MouseButton::Left { s.item_interaction.pointer_up(); }
@@ -8058,6 +8085,10 @@ impl Render for Browser {
                     }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" && s.dismiss_pending_shell_menu(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
                         cx.stop_propagation();
                         return;
@@ -8837,8 +8868,10 @@ fn main() {
     #[cfg(all(windows, feature = "experimental-native-filename-index"))]
     fm_application::lertaro_query::set_search_scratch_directory(&data_dir);
     #[cfg(windows)]
-    if normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
-        && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
+    if normal_read_scope && !review_only && compact_launch.is_none()
+        && (matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
+            && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
+            || profile.mode == fm_settings::profile_paths::Mode::Portable)
     {
         let _ = std::thread::Builder::new()
             .name("fm-startup-integration".into())
@@ -9082,7 +9115,7 @@ fn main() {
             record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
             record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));
         }
-        ui_icons::system::configure(loaded.snapshot.preferences.use_system_file_icons, cx);
+        ui_icons::system::configure(loaded.snapshot.preferences.effective_system_file_icons(), cx);
         let theme = cx.new(|_| loaded.snapshot.preferences.theme(loaded.snapshot.revision));
         let browser_theme=theme.clone();
         let launch=move |cx:&mut App|->Result<(),String>{

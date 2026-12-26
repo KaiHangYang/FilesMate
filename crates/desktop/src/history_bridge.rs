@@ -276,7 +276,8 @@ impl Browser {
             return;
         }
         self.seen_history_revision = hub.history_ui_revision;
-        let raw = hub.history.clone().unwrap_or_else(empty_history);
+        let mut raw = hub.history.clone().unwrap_or_else(empty_history);
+        hub.delete_feedback.present_choices(&mut raw.recent);
         let prefs = operation_preferences_host::snapshot(cx);
         let snapshot = fm_operations::preferences::history_for_display(raw.clone(), &prefs.operations).unwrap_or(raw);
         let busy = !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some();
@@ -367,6 +368,12 @@ impl Browser {
                 }
             }
             HistoryAction::OpenTransferFolder(path) => self.open_transfer_directory_tab(path, cx),
+            HistoryAction::CopyTransferPath(path) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+                self.operation_notice(crate::transfer_ui::l10n(
+                    "已复制接收目录", "已複製接收目錄", "Receive folder copied", "受信フォルダーをコピーしました",
+                ).into(), cx);
+            }
             HistoryAction::ReviewJournal(_) => {
                 self.operations.update(cx, |h, cx| h.review_history(cx))
             }

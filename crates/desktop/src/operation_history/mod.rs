@@ -42,6 +42,7 @@ pub enum HistoryAction {
     SelectTransfer(String),
     HideTransfer(String),
     OpenTransferFolder(PathBuf),
+    CopyTransferPath(String),
     Open(LocatedFile),
     Locate(LocatedFile),
     OpenRecycleBin,
@@ -526,7 +527,7 @@ impl HistoryPanel {
             .when(!self.compact,|d|d.child(self.row_action(9_200_300+index as u64,
                 fm_settings::localization::tr("history.card.inspect"),HistoryAction::SelectOperation(id),self.selected!=Some(id),t,cx)))
             .when_some(undo_reason,|d,key|d.child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(fm_settings::localization::tr(key))))
-            .when(!details.is_empty(),|d|d.child(div().text_color(rgb(t.danger)).text_size(px(t.details_font_size)).child(details)));
+            .when(!details.is_empty(),|d|d.child(div().text_color(rgb(if danger {t.danger} else {t.muted})).text_size(px(t.details_font_size)).child(details)));
 
         if let Some(frame)=&self.semantic_frame {
             crate::semantic::element(card,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,
@@ -598,16 +599,24 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     {
         return (fm_settings::localization::tr("结果不明 · 已暂停"), true);
     }
+    // Older journals and interrupted prompts can contain the capacity check
+    // without a later deletion. It never implies that deletion failed.
+    if matches!(entry.report.command, FileCommand::Recycle)
+        && items.iter().all(crate::operation_feedback_model::capacity_check)
+    {
+        return (fm_settings::localization::tr("未移到回收站"), false);
+    }
     if items.iter().any(|i| matches!(i.state, ItemState::Complete))
         && items
             .iter()
             .any(|i| !matches!(i.state, ItemState::Complete))
     {
-        return (fm_settings::localization::tr("部分完成"), true);
+        let danger = items.iter().any(|i| matches!(i.state, ItemState::Failed(_))
+            && !crate::operation_feedback_model::capacity_check(i));
+        return (fm_settings::localization::tr("部分完成"), danger);
     }
-    if items
-        .iter()
-        .any(|i| matches!(i.state, ItemState::Failed(_)))
+    if items.iter().any(|i| matches!(i.state, ItemState::Failed(_))
+        && !crate::operation_feedback_model::capacity_check(i))
     {
         return (fm_settings::localization::tr("未执行 / 失败"), true);
     }
@@ -617,7 +626,8 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     {
         return (fm_settings::localization::tr("已取消"), false);
     }
-    if !items.is_empty() && items.iter().all(|i| matches!(i.state, ItemState::Skipped)) {
+    if items.iter().all(|i| matches!(i.state, ItemState::Skipped)
+        || crate::operation_feedback_model::capacity_check(i)) {
         return (fm_settings::localization::tr("已跳过"), false);
     }
     (fm_settings::localization::tr("已完成"), false)
@@ -640,16 +650,25 @@ impl HistoryPanel {
     fn running_row(&self, t: &ThemeSnapshot, cx: &mut Context<Self>) -> Div {
         use fm_settings::localization::tr;
         let progress = self.live_progress.as_ref();
-        let title = tr(match progress.map(|progress| progress.status) {
+        let recycle_stage = progress.and_then(crate::operation_feedback_model::recycle_stage);
+        let title = recycle_stage.unwrap_or_else(|| tr(match progress.map(|progress| progress.status) {
             Some(FileProgressStatus::Paused) => "已暂停",
             Some(FileProgressStatus::WaitingForConflict) => "history.card.waiting_conflict",
             Some(FileProgressStatus::CancelRequested) => "history.card.cancelling",
             _ => "操作进行中…",
-        });
-        let percent = progress.and_then(|progress| progress.percentage).map(|percent| percent.value.min(100));
+        }));
+        // The item fraction is not the progress of the current tree scan.
+        let percent = progress.filter(|_| recycle_stage.is_none())
+            .and_then(|progress| progress.percentage).map(|percent| percent.value.min(100));
         let icon = progress.map_or(crate::ui_catalog::Glyph::History, |progress| operation_glyph(progress.kind));
-        let source = progress.and_then(|progress| progress.source.as_ref())
-            .and_then(|source| source.path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let source = progress.and_then(|p| {
+            let name = p.source.as_ref()?.path.file_name()?.to_string_lossy();
+            if recycle_stage.is_some() && p.source_count > 1 && let Some(index) = p.current_index {
+                Some(format!("{}/{} · {name}", index + 1, p.source_count))
+            } else {
+                Some(name.into_owned())
+            }
+        });
         let cancellable = progress.is_none_or(|progress| progress.controls.cancel.supported);
         div().w_full().min_w_0().flex().flex_col().gap(px(5.)).p(px(t.gap))
             .rounded(px(crate::ui_style::Metrics::new(t).row_radius))
@@ -659,8 +678,11 @@ impl HistoryPanel {
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .when_some(percent, |row, value| row.child(div().text_size(px(t.details_font_size)).child(format!("{value}%"))))
                 .child(self.row_action(9_200_050, tr("取消操作"), HistoryAction::Cancel, cancellable, t, cx)))
-            .when_some(source, |row, source| row.child(div().min_w_0().truncate().text_size(px(t.details_font_size))
-                .text_color(rgb(t.muted)).child(source)))
+            // Measure after the deferred popup has its width, as in completed cards.
+            .when_some(source, |row, source| row.child(div().w_full().min_w_0().overflow_hidden()
+                .text_color(rgb(t.muted)).child(crate::ui_elided_label::label(
+                    source, t.details_font_size, crate::ui_elided_label::Elide::Middle,
+                ).with_clipped_tooltip(Some(t)))))
             .when_some(percent, |row, value| row.child(div().w_full().h(px(3.)).rounded_full().bg(rgb(t.border))
                 .child(div().w(relative(f32::from(value) / 100.)).h_full().rounded_full().bg(rgb(t.accent)))))
     }

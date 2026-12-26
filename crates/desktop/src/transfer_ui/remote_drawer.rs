@@ -367,7 +367,12 @@ impl Browser {
         let proto = rd.protocol_badge.clone();
         let copy_hint = format!("{} · {title}", l10n("复制到远端", "複製到遠端", "Copy to remote", "リモートにコピー"));
         let perm = rd.permission;
-        let roots = rd.roots.clone();
+        let mut roots = rd.roots.clone();
+        for root in &mut roots {
+            if root.kind == RemoteRootKind::Inbox && root.label == "默认接收目录" {
+                root.label = fm_settings::localization::tr("默认接收目录").to_owned();
+            }
+        }
         let current_root_id = rd.current_root_id.clone();
         let current_rel_path = rd.current_rel_path.clone();
         let request = rd.browse_request;
@@ -975,6 +980,7 @@ impl Browser {
                     dt.font_size,
                     crate::ui_elided_label::Elide::Tail,
                 )
+                .with_clipped_tooltip(Some(&dt))
                 .into_any_element();
                 let badge_label = remote_type_badge_label(&entry);
                 let size_text = if is_dir {
@@ -987,12 +993,7 @@ impl Browser {
                 } else {
                     columns::format_local_timestamp(entry.modified_ms)
                 };
-                let full_name = entry.name.clone();
-                let hint_theme = dt.clone();
                 let name = div().id(("remote-row-name", idx)).w_full().min_w_0().flex().items_center()
-                    .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-                        text: full_name.clone(), theme: hint_theme.clone(),
-                    }).into())
                     .when(open_on_name, |name| name.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                         s.remote_pick_row(request, &rel_name, &order_name, e, true, window, cx);
                     })))
@@ -1989,17 +1990,19 @@ impl Browser {
         let Some(source) = drawer.source.clone() else { return };
         if drawer.needs_pairing || drawer.inline_action.is_some() { return; }
         let request = drawer.browse_request;
-        let path = self.remote_drawer_editable_path();
+        let path = drawer.copy_path(&drawer.current_rel_path);
+        let ready = path.is_some();
         let current = move |host: &Self| {
             let d = &host.transfer_ui.remote_drawer;
             d.open && d.active && !d.needs_pairing && d.source.as_ref() == Some(&source)
                 && d.browse_request == request && d.inline_action.is_none()
         };
         let mut menu = Menu::default();
-        let ready = drawer.roots.iter().any(|root| root.id == drawer.current_root_id);
         let still_current = current.clone();
-        menu.add(62821, tr("复制路径"), Glyph::Link.into(), ready, move |host, cx| {
-            if still_current(host) { cx.write_to_clipboard(ClipboardItem::new_string(path.clone())); }
+        menu.add(62821, tr("复制路径"), Glyph::CopyPath.into(), ready, move |host, cx| {
+            if still_current(host) && let Some(path) = &path {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+            }
         });
         let still_current = current.clone();
         menu.add(62822, tr("编辑路径"), Glyph::Rename.into(), true, move |host, cx| {
@@ -2064,16 +2067,8 @@ impl Browser {
             menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
                 Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
             menu.add(62819, l10n("复制远端路径", "複製遠端路徑", "Copy remote path", "リモートパスをコピー"),
-                Glyph::Link.into(), true, bound(|host, cx| {
-                    let drawer = &host.transfer_ui.remote_drawer;
-                    let selected_paths: Vec<String> = drawer.entries.iter()
-                        .filter(|e| drawer.selection.contains(&e.rel_path))
-                        .map(|e| {
-                            if e.rel_path.starts_with('/') { e.rel_path.clone() } else { format!("/{}", e.rel_path) }
-                        })
-                        .collect();
-                    if !selected_paths.is_empty() {
-                        let text = selected_paths.join("\r\n");
+                Glyph::CopyPath.into(), permission.can_browse(), bound(|host, cx| {
+                    if let Some(text) = host.transfer_ui.remote_drawer.selected_paths() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         host.operation_notice(format!("{}：{text}", l10n("已复制远端路径", "已複製遠端路徑", "Copied remote path", "リモートパスをコピーしました")), cx);
                     }
