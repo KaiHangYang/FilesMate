@@ -597,7 +597,7 @@ impl Browser {
         )
         .into_any_element()
     }
-    pub(crate) fn sidebar_drive_count(&self)->usize {self.workspace_policy.home.capacities.drives.len()}
+    pub(crate) fn sidebar_drive_count(&self)->usize {self.workspace_policy.home.capacities.visible_drives().count()}
     pub(crate) fn render_main_drives(&mut self,density:crate::chrome_ui::Density,
         frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         // Share Home's bounded asynchronous cache; rendering does not query native capacity.
@@ -605,7 +605,8 @@ impl Browser {
         let t = self.theme.read(cx).clone();
         let mut rows=Vec::new();
         let collapsed=self.sidebar_collapsed(fm_settings::sidebar::Group::Drives,cx);
-        for (i,drive) in self.workspace_policy.home.capacities.drives.clone().into_iter().enumerate().filter(|_|!collapsed){
+        let drives: Vec<_> = self.workspace_policy.home.capacities.visible_drives().filter(|_| !collapsed).cloned().collect();
+        for (i,drive) in drives.into_iter().enumerate(){
             let node=68800+i as u64;
             let letter=crate::chrome_ui::drive_identity::root_letter(&drive.path);
             let label = drive.label(letter);
@@ -752,8 +753,7 @@ impl Browser {
                 .workspace_policy
                 .home
                 .capacities
-                .drives
-                .iter()
+                .visible_drives()
                 .filter(|_| show_drives)
                 .cloned()
                 .enumerate()

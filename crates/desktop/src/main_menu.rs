@@ -356,6 +356,15 @@ impl Browser {
         }
         rows
     }
+    pub(crate) fn background_controls(&self,cx:&App) -> (Vec<Item>, BTreeMap<u64,Icon>, BTreeMap<u64,semantic::Command>) {
+        let mut b = Commands {owner:self.tabs[self.active].session.id,actions:BTreeMap::new(),icons:BTreeMap::new()};
+        let mut items = self.main_blank_items(&mut b,cx);
+        // Paste and bookmark are supplied by the shared, customizable folder menu.
+        items.retain(|row| !matches!(row.id,56634 | 56635));
+        b.actions.remove(&56634);
+        b.actions.remove(&56635);
+        (items,b.icons,b.actions)
+    }
     fn main_blank_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
         let directory=self.tabs[self.active].kind==TabKind::Directory;
         b.icons.insert(56630,Glyph::Add.into());

@@ -28,12 +28,20 @@ impl Capacity {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    EmptyOptical,
     NotReady,
     AccessDenied,
     Offline,
     InvalidData,
     Interrupted,
     Windows(u32),
+}
+fn capacity_failure(code: u32, drive_type: impl FnOnce() -> u32) -> Failure {
+    // ERROR_NOT_READY / ERROR_NO_MEDIA_IN_DRIVE on DRIVE_CDROM only.
+    if matches!(code, 21 | 1112) && drive_type() == 5 {
+        return Failure::EmptyOptical;
+    }
+    windows_failure(code)
 }
 fn windows_failure(code: u32) -> Failure {
     match code {
@@ -90,7 +98,9 @@ pub fn read(path: &Path) -> Result<Capacity, Failure> {
             Some(&mut volume_free),
         )
     }
-    .map_err(|error| windows_failure(error.code().0 as u32 & 0xffff))?;
+    .map_err(|error| capacity_failure(error.code().0 as u32 & 0xffff, || unsafe {
+        windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(wide.as_ptr()))
+    }))?;
     Capacity::from_windows(total, available, volume_free)
 }
 
@@ -147,6 +157,17 @@ fn scan_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_empty_optical_drives_are_hidden() {
+        for code in [21, 1112] {
+            assert_eq!(capacity_failure(code, || 5), Failure::EmptyOptical);
+            for kind in [2, 3, 4] {
+                assert_eq!(capacity_failure(code, || kind), Failure::NotReady);
+            }
+        }
+        assert_eq!(capacity_failure(1005, || 5), Failure::NotReady);
+        assert_eq!(capacity_failure(5, || 5), Failure::AccessDenied);
+    }
     #[test]
     fn capacities_keep_u64_precision_and_never_mix_quota_scopes() {
         let total = 20u64 * 1024 * 1024 * 1024 * 1024;

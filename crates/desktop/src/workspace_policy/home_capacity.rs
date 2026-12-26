@@ -73,6 +73,11 @@ pub struct Snapshot {
     pub drives: Vec<Drive>,
 }
 impl Snapshot {
+    pub(super) fn visible_drives(&self) -> impl Iterator<Item = &Drive> {
+        self.drives.iter().filter(|drive| {
+            drive.mapped || drive.reading != Reading::Unavailable(Failure::EmptyOptical)
+        })
+    }
     pub fn begin(&mut self, generation: u64, paths: Vec<PathBuf>) {
         self.generation = generation;
         let previous = std::mem::take(&mut self.drives);
@@ -81,7 +86,7 @@ impl Snapshot {
             .map(|path| {
                 if let Some(old) = previous.iter().find(|drive| drive.path == path) {
                     let mut drive = old.clone();
-                    if !drive.mapped && !matches!(drive.reading, Reading::Ready(_)) {
+                    if !drive.mapped && !matches!(drive.reading, Reading::Ready(_) | Reading::Unavailable(Failure::EmptyOptical)) {
                         drive.reading = Reading::Pending;
                     }
                     drive
@@ -198,7 +203,7 @@ impl Reading {
                     fm_settings::localization::tr("总容量")
                 })), ("1", format!("{}", bytes(c.total_bytes))), ("2", format!("{}", bytes(c.free_bytes))), ("3", format!("{}", bytes(c.used_bytes)))]),
             Self::Unavailable(error) => match error {
-                Failure::NotReady => fm_settings::localization::tr("驱动器未就绪，容量暂不可用").into(),
+                Failure::EmptyOptical | Failure::NotReady => fm_settings::localization::tr("驱动器未就绪，容量暂不可用").into(),
                 Failure::AccessDenied => fm_settings::localization::tr("无权读取容量").into(),
                 Failure::Offline => fm_settings::localization::tr("驱动器不可用或已断开").into(),
                 Failure::InvalidData => fm_settings::localization::tr("未取得有效容量数据").into(),
@@ -226,6 +231,24 @@ fn bytes(value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optical_drive_returns_when_media_is_mounted() {
+        let mut snapshot = Snapshot::default();
+        let cd = PathBuf::from(r"G:\");
+        let net = PathBuf::from(r"Z:\");
+        let paths = vec![cd.clone(), net.clone()];
+        snapshot.begin(1, paths.clone());
+        snapshot.apply(1, &cd, Err(Failure::EmptyOptical));
+        snapshot.apply(1, &net, Err(Failure::Offline));
+        assert_eq!(snapshot.visible_drives().map(|d| &d.path).collect::<Vec<_>>(), [&net]);
+        snapshot.begin(2, paths);
+        assert_eq!(snapshot.visible_drives().count(), 1);
+        snapshot.apply(2, &cd, Ok(sample()));
+        assert_eq!(snapshot.visible_drives().count(), 2);
+        snapshot.apply(2, &cd, Err(Failure::EmptyOptical));
+        assert_eq!(snapshot.visible_drives().count(), 1);
+    }
+
     fn sample() -> Capacity {
         Capacity {
             total_bytes: 1024,

@@ -4,6 +4,7 @@ mod policy;
 mod lifecycle;
 mod extension_policy;
 mod compact;
+mod background;
 mod customization;
 mod pinned;
 mod warm;
@@ -276,6 +277,7 @@ struct PresentationStamp {
 
 #[derive(Default)]
 pub struct State {
+    background: Option<background::DirectoryMenu>,
     generation:u64,
     pinned: pinned::Pinned,
     location_menu: Option<LocationMenu>,
@@ -428,7 +430,7 @@ impl Browser {
         let binding = self.file_context_binding(cx)?;
         let v = self.tabs[self.active].view.as_ref()?;
         let h=self.operations.read(cx);
-        Some(MenuContext{
+        let mut context = MenuContext{
             binding,
             selected:v.selected,selected_directories:usize::from(v.selected==1 && v.primary.as_ref().is_some_and(|(_,e)|e.is_dir)),
             // A background scan may still publish Loading after these selected FileIds resolved.
@@ -441,7 +443,14 @@ impl Browser {
             destination_ready:v.root_file.is_some(),
             clipboard_available:crate::transfer_ui::remote_clipboard_available(cx) || fm_platform_windows::file_clipboard::paste_available(),
             mutation_blocked:!h.shell_available(),
-        })
+        };
+        if let Some(menu) = &self.file_context.background {
+            if !menu.matches(self) { return None; }
+            context.selected = 1;
+            context.selected_directories = 1;
+            context.selected_unavailable = false;
+        }
+        Some(context)
     }
     pub(crate) fn open_file_context(&mut self, index: usize, expected: fm_contracts::item_interaction::ItemKey,
         painted_file: &LocatedFile, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>,
@@ -719,6 +728,11 @@ impl Browser {
             && self.operations.read(cx).shell.reservation.is_none()
     }
     fn file_context_selection_matches(&self,cx:&Context<Self>)->bool {
+        if let Some(menu) = &self.file_context.background {
+            return menu.matches(self) && self.file_context.files.as_slice() == std::slice::from_ref(&menu.root)
+                && self.file_context.binding.zip(self.file_context_binding(cx))
+                    .is_some_and(|(old,now)| lifecycle::same_selection(old,now));
+        }
         self.file_context.selection.as_ref().is_some_and(|stamp|
             self.tabs.get(self.active).and_then(|tab|tab.view.as_ref())
                 .is_some_and(|view|stamp.matches(view)))
@@ -879,6 +893,7 @@ impl Browser {
     }
     #[track_caller]
     fn retain_dismissed_inventory(&mut self, cx: &mut Context<Self>) {
+        if self.file_context.background.is_some() { return; }
         let Some(binding) = self.file_context.binding else { return; };
         if self.file_context.menu.is_none() || self.file_context.files.is_empty()
             || self.file_context.full_menu.is_some() || self.file_context.native_error.is_some()
@@ -930,14 +945,17 @@ impl Browser {
     pub(crate) fn open_directory_background_shell(&mut self, anchor: Point<Pixels>,
         window: &Window, cx: &mut Context<Self>) -> bool {
         let tab = &self.tabs[self.active];
-        if !self.preferences.read(cx).prefs.context_menu.windows_native_menu
-            || tab.kind != TabKind::Directory || tab.unavailable || tab.relocating
-            || !tab.directory_projection_current() || !self.operations.read(cx).shell_available()
+        if tab.kind != TabKind::Directory || tab.unavailable || tab.relocating
+            || !tab.directory_projection_current()
         {
             return false;
         }
         let Some(view) = tab.view.as_ref() else { return false; };
         let Some(directory) = view.root_file.clone() else { return false; };
+        if !self.preferences.read(cx).prefs.context_menu.windows_native_menu {
+            return self.is_primary && self.open_compact_background(directory,anchor,window,cx);
+        }
+        if !self.operations.read(cx).shell_available() { return false; }
         let Some(screen) = physical_point(self.native_handle, anchor, window.scale_factor()) else { return false; };
         let target = LocationMenuTarget::Background { ticket: view.ticket, directory };
         self.close_chrome_menu();
@@ -1287,6 +1305,13 @@ impl Browser {
     fn request_full_file_menu(&mut self, cx: &mut Context<Self>) {
         let Some(current) = self.file_context(cx) else { return; };
         if self.file_context.full_menu.is_some() || !self.can_request_full_menu(current, cx) { return; }
+        if let Some(menu) = &self.file_context.background {
+            let target = LocationMenuTarget::Background { ticket: current.binding.ticket, directory: menu.root.clone() };
+            let anchor = self.file_context.anchor;
+            self.open_location_shell(target, self.file_context.screen.unwrap(), cx);
+            self.file_context.anchor = anchor;
+            return;
+        }
         self.begin_full_menu(cx);
         self.file_context.native_error = None;
         self.file_context.full_menu_failed = false;
@@ -1543,6 +1568,12 @@ impl Browser {
                     || !lifecycle::same_selection(previous,current.binding) {
                     self.close_file_context(cx);return;
                 }
+                if let Some(menu) = &self.file_context.background {
+                    let root = menu.root.clone();
+                    self.close_file_context(cx);
+                    self.run_background_command(root,command,cx);
+                    return;
+                }
                 // Same actor selection; local routes still recapture current revision before execution.
                 let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,
                     ShellBridge::default(),ShellShape::NeedsNative).with_tag_editor()
@@ -1599,7 +1630,8 @@ impl Browser {
         if let Some(roots) = roots {
             let mode = if popup_only { ShellMode::PopupOnly } else { ShellMode::Interactive };
             let binding = self.file_context.binding.unwrap();
-            let result = roots.and_then(|roots| self.open_file_context_helper(binding, roots, mode, ShellTarget::Items, cx));
+            let target = if self.file_context.background.is_some() { ShellTarget::DirectoryBackground } else { ShellTarget::Items };
+            let result = roots.and_then(|roots| self.open_file_context_helper(binding, roots, mode, target, cx));
             match result {
                 Ok(()) => {
                     if let Some(request) = &mut self.file_context.full_menu { request.started = true; }
@@ -1645,6 +1677,10 @@ impl Browser {
                         if self.pending_operations.len()>=4 {self.close_file_context(cx);return;}
                         let original=self.file_context.binding.unwrap();
                         self.file_context.authorization_capture=Some(current.binding);
+                        if let Some(menu) = &self.file_context.background {
+                            self.authorize_captured_file_context(original,current.binding,vec![menu.root.clone()],cx);
+                            return;
+                        }
                         self.capture_action(CapturedAction::ContextMenuAuthorize{original,current:current.binding},cx);
                         if !self.pending_operations.values().any(|a|matches!(a,CapturedAction::ContextMenuAuthorize{original:o,current:c} if *o==original&&*c==current.binding)) {
                             self.close_file_context(cx);self.operation_error(fm_settings::localization::tr("未能核实菜单对象，操作未执行").into(),cx);
@@ -1860,7 +1896,11 @@ impl Browser {
         // visibility, user layout and localized captions are applied.
         let item=|index: usize, row:&fm_application::context_menu::Row| {
             debug_assert_eq!(MENU_COMMANDS[index].command, row.spec.command);
-            let host_enabled=self.chrome_action_enabled(row.spec.key,cx);
+            // Toolbar enablement describes selected rows. The background has its own
+            // verified root and still uses the shared model's capability checks.
+            let host_enabled = if self.file_context.background.is_some() {
+                row.spec.command != MenuCommand::Paste || self.chrome_action_enabled("toolbar-paste",cx)
+            } else { self.chrome_action_enabled(row.spec.key,cx) };
             let mut reason=row.disabled.map(|why|fm_settings::localization::tr(policy::reason_key(why, shell_block)).to_owned());
             if selection_failed {
                 reason = Some(fm_settings::localization::tr("context.reason.unavailable").into());
@@ -2041,6 +2081,9 @@ impl Browser {
             send_extra_icons.clone_from(&targets.icons);
             captured_model.items.push(targets.item(ready, current.selection_pending));
         }
+        if self.file_context.background.is_some() {
+            background::restrict(&mut captured_model);
+        }
         let layout = self.file_context_layout.get(presentation);
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
@@ -2081,6 +2124,13 @@ impl Browser {
             icons.insert(id, Glyph::Tree.into());
         }
         fill_dynamic_icons(&view_model, &mut icons);
+        if let Some(menu) = &self.file_context.background {
+            let mut controls = menu.items.clone();
+            if !view_model.items.is_empty() { controls.push(Item::separator()); }
+            controls.append(&mut view_model.items);
+            view_model.items = controls;
+            icons.extend(menu.icons.clone());
+        }
         self.publish_preview_capabilities(&model, current, bridge, cx);
         self.file_context.model=Some(model);
         if let Some(menu)=&self.file_context.menu {
@@ -2134,6 +2184,14 @@ impl Browser {
     }
 
     fn invoke_file_context(&mut self,id:u64,cx:&mut Context<Self>) {
+        if let Some(menu) = &self.file_context.background {
+            if !self.file_context_selection_matches(cx) { self.close_file_context(cx); return; }
+            if let Some(action) = menu.actions.get(&id).cloned() {
+                self.close_file_context(cx);
+                action(self,cx);
+                return;
+            }
+        }
         if self.file_context.full_menu.is_some() {
             if self.file_context.menu.is_none() { return; }
             // A local choice supersedes the pending popup. Invalidate the
@@ -2297,6 +2355,7 @@ impl Browser {
             self.close_file_context(cx);self.expand(Some(row),how,cx);return;
         }
         let Some(spec)=id.checked_sub(ID_BASE).and_then(|v|MENU_COMMANDS.get(v as usize)) else{return;};
+        if self.file_context.background.is_some() && !background::applicable(spec.command) { return; }
         if spec.command == MenuCommand::MoreOptions {
             self.request_full_file_menu(cx);
             return;
