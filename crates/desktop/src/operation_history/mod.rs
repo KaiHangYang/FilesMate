@@ -215,6 +215,11 @@ impl HistoryPanel {
             });
         }).detach();
     }
+    pub(crate) fn clear_matching_feedback(&mut self, original: &str, cx: &mut Context<Self>) {
+        if self.feedback.as_deref() == Some(original) {
+            self.feedback(None, cx);
+        }
+    }
     pub(crate) fn feedback(&mut self,feedback:Option<String>,cx:&mut Context<Self>) {
         self.feedback=feedback;cx.notify();
     }
@@ -493,11 +498,7 @@ impl HistoryPanel {
             .report
             .items
             .iter()
-            .filter_map(|i| match &i.state {
-                ItemState::Failed(e) => Some(crate::operation_feedback_model::retained_message(i).unwrap_or(e)),
-                ItemState::OutcomeUnknown(e) => Some(e.as_str()),
-                _ => None,
-            })
+            .filter_map(crate::operation_feedback_model::file_failure)
             .take(3)
             .collect::<Vec<_>>()
             .join(" · ");
@@ -593,11 +594,17 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     if items.is_empty() {
         return (fm_settings::localization::tr("history.card.no_details"), false);
     }
-    if items
-        .iter()
-        .any(|i| matches!(i.state, ItemState::OutcomeUnknown(_)))
-    {
+    if items.iter().any(|i| matches!(&i.state, ItemState::OutcomeUnknown(reason)
+        if reason != fm_operations::coordinator::permission_history::RETRY_UNKNOWN)) {
         return (fm_settings::localization::tr("结果不明 · 已暂停"), true);
+    }
+    if items.iter().any(|i| matches!(i.state, ItemState::OutcomeUnknown(_))) {
+        return (fm_settings::localization::tr("结果待核对"), true);
+    }
+    if matches!(entry.report.command, FileCommand::Recycle)
+        && items.iter().all(crate::operation_feedback_model::recycle_in_use)
+    {
+        return (fm_settings::localization::tr("文件正被占用"), true);
     }
     // Older journals and interrupted prompts can contain the capacity check
     // without a later deletion. It never implies that deletion failed.

@@ -24,7 +24,51 @@ impl Fixture {
     }
 }
 fn tx(id:u64)->Transaction {
-    Transaction{authority:vec![],relocations:vec![],command:FileCommand::Recycle,completed:vec![],batch:false,id,inverse:vec![],retained:0,blocked:false}
+    Transaction{cross_moves: Vec::new(), authority:vec![],relocations:vec![],command:FileCommand::Recycle,completed:vec![],batch:false,id,inverse:vec![],retained:0,blocked:false}
+}
+
+#[test]
+fn recycle_access_denial_never_unfreezes_changed_missing_or_observed_items() {
+    verify_recycle_refusal(mutations::RecycleRefusal::AccessDenied, "0x80270021");
+}
+
+#[test]
+fn recycle_access_sharing_conflict_requires_an_intact_original_without_a_receipt() {
+    verify_recycle_refusal(mutations::RecycleRefusal::InUse, "0x80270027");
+}
+
+fn verify_recycle_refusal(refusal: mutations::RecycleRefusal, code: &str) {
+    for case in ["verified", "changed", "missing", "replaced", "observed"] {
+        let mut f = Fixture::new();
+        let path = f.root.join("protected.txt");
+        fs::write(&path, "original").unwrap();
+        let source = platform::locate(&path).unwrap();
+        let stamp = manifest(&source, &Cancel::default()).unwrap();
+        let slot = f.c.reserve_recovery("recycle", &source, &path, None, None, &stamp).unwrap();
+        match case {
+            "changed" => fs::write(&path, "different").unwrap(),
+            "missing" => fs::rename(&path, f.root.join("moved.txt")).unwrap(),
+            "replaced" => {
+                fs::rename(&path, f.root.join("original.txt")).unwrap();
+                fs::write(&path, "original").unwrap();
+            }
+            _ => {}
+        }
+        let observation = mutations::ShellObservation {
+            completed: None,
+            observed: (case == "observed").then(|| ("unresolved".into(), f.root.join("observed"))),
+            failure: Some(format!("Shell aggregate outcome: {code}")),
+            recycle_refusal: Some(refusal),
+        };
+        let err = f.c.settle_recycle_observation(slot, observation, &source, &stamp, None, Default::default()).unwrap_err();
+        assert_eq!(err.kind() == refusal.retained_error().kind(), case == "verified", "{case}");
+        assert_eq!(err.to_string() == refusal.retained_error().to_string(), case == "verified", "{case}");
+        assert_eq!(f.c.history_snapshot().outcome_unknown, case != "verified", "{case}");
+        assert_eq!(f.c.recovery[slot].view.frozen, case != "verified", "{case}");
+        assert_eq!(f.c.recovery[slot].view.verified_recycle_refusal(), case == "verified", "{case}");
+        f.c.recovery[slot].view.frozen = true;
+        assert!(!f.c.recovery[slot].view.verified_recycle_refusal());
+    }
 }
 
 #[test]
@@ -60,7 +104,7 @@ fn commit_observed_recycle(f:&mut Fixture,request:&FileRequest,tree:Vec<Stamp>,m
     f.c.recovery[slot].view.phase="recycle identity and tree verified".into();
     f.c.log_recycled(&source,&shell,&stamp,&None).unwrap();
     tx.retained=tree_bytes(&stamp);
-    tx.inverse.push(Inverse::Restore(Saved{shell,stamp,original:source.path.clone(),parent:platform::locate(&f.root).unwrap()}));
+    tx.inverse.push(Inverse::Restore(Saved{pair:None,shell,stamp,original:source.path.clone(),parent:platform::locate(&f.root).unwrap()}));
     f.c.retained+=tx.retained;f.c.undo.push(tx);
     let item=ItemReceipt{item:0,source:Some(source),destination:Some(file),state:ItemState::Complete,source_removed:true,undoable:true};
     f.c.log(serde_json::json!({"event":"item","operation":request.captured.id,"receipt":item})).unwrap();

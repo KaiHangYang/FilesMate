@@ -109,6 +109,14 @@ impl Drop for CreatedRecord {
 impl Candidate {
     /// All probes before this returns are read-only. A declined item may use the Shell.
     pub fn prepare(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
+        Self::probe(source, cancel, false)
+    }
+
+    pub fn prepare_move(source: &LocatedFile, cancel: &Cancel) -> io::Result<Option<Self>> {
+        Self::probe(source, cancel, true)
+    }
+
+    fn probe(source: &LocatedFile, cancel: &Cancel, moving: bool) -> io::Result<Option<Self>> {
         // Unknown limits and unsupported probes can still use Shell. A known
         // shortfall must return to the user before any irreversible operation.
         enum Probe {
@@ -133,7 +141,7 @@ impl Candidate {
             {
                 return Err(unsupported());
             }
-            let max = capacity(&volume.guid)?;
+            let (max, estimate) = capacity(&volume.guid, moving.then_some(root.as_path()))?;
             let lease = mutations::mutation_lease(&source.path)?;
             let facts = source_snapshot::read(&lease)?;
             if facts.id != source.id
@@ -149,14 +157,18 @@ impl Candidate {
                 within_capacity(0, facts.bytes, max)
             };
             cancelled(cancel)?;
-            let Some(size) = size else { return Ok(Probe::TooLarge) };
+            let Some(size) = size else {
+                if estimate { return Err(unsupported()); }
+                return Ok(Probe::TooLarge);
+            };
             let bin = Bin::open(&root)?;
-            if bin.file.id.volume != source.id.volume {
+            if bin.file.id.volume != source.id.volume || (moving && !trusted_bin(&bin.directory)) {
                 return Err(unsupported());
             }
             let used = usage::bytes(&bin, cancel)?;
             cancelled(cancel)?;
             if within_capacity(used, size, max).is_none() {
+                if estimate { return Err(unsupported()); }
                 return Ok(Probe::NoRoom);
             }
             Ok(Probe::Ready(Self {
@@ -721,6 +733,33 @@ fn user_sid() -> Option<&'static str> {
         .as_deref()
 }
 
+fn trusted_bin(folder: &File) -> bool {
+    use windows::Win32::Security::{
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut owner = PSID::default();
+    // Use the leased directory handle, not a new open of the path.
+    unsafe {
+        if GetSecurityInfo(
+            HANDLE(folder.as_raw_handle()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+            Some(&mut owner), None, None, None, Some(&mut sd),
+        ).ok().is_err() {
+            return false;
+        }
+        let _descriptor = Owned::new(HLOCAL(sd.0));
+        let mut sid = PWSTR::null();
+        if owner.is_invalid() || ConvertSidToStringSidW(owner, &mut sid).is_err() {
+            return false;
+        }
+        let _memory = Owned::new(HLOCAL(sid.0.cast()));
+        sid.to_string().is_ok_and(|value| {
+            value == "S-1-5-18" || value == "S-1-5-32-544" || user_sid() == Some(value.as_str())
+        })
+    }
+}
+
 fn policy_allows() -> io::Result<bool> {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
@@ -733,7 +772,7 @@ fn policy_allows() -> io::Result<bool> {
     Ok(true)
 }
 
-fn capacity(volume: &str) -> io::Result<u64> {
+fn capacity(volume: &str, moved_on: Option<&Path>) -> io::Result<(u64, bool)> {
     let start = volume.find('{').ok_or_else(unsupported)?;
     let end = volume
         .find('}')
@@ -746,10 +785,20 @@ fn capacity(volume: &str) -> io::Result<u64> {
     if dword(HKEY_CURRENT_USER, &key, "NukeOnDelete")?.unwrap_or(0) != 0 {
         return Err(unsupported());
     }
-    dword(HKEY_CURRENT_USER, &key, "MaxCapacity")?
-        .filter(|size| *size != 0)
-        .map(|size| u64::from(size) * 1024 * 1024)
-        .ok_or_else(unsupported)
+    if let Some(size) = dword(HKEY_CURRENT_USER, &key, "MaxCapacity")? {
+        return (size != 0).then_some((u64::from(size) * 1024 * 1024, false)).ok_or_else(unsupported);
+    }
+    // A new drive can have an existing Windows bin and no custom quota.
+    // Only use the fast path for small moves in this case. Leave all other
+    // decisions to Windows. A disabled bin or failed policy read never gets here.
+    let root = moved_on.ok_or_else(unsupported)?;
+    let mut total = 0;
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            &HSTRING::from(root.as_os_str()), None, Some(&mut total), None,
+        )
+    }.map_err(|_| unsupported())?;
+    (total != 0).then_some(((total / 100).min(64 * 1024 * 1024), true)).ok_or_else(unsupported)
 }
 
 fn dword(hive: HKEY, key: &str, value: &str) -> io::Result<Option<u32>> {

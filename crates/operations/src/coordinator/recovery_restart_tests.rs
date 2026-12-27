@@ -113,11 +113,11 @@ fn legacy_cross_checkpoint_undo_allowed_but_all_redo_entrypoints_refuse_before_a
     let mut f=Fixture::new();let original=f.source();let destination=f.peer.join("dst/owned.txt");fs::copy(&original.path,&destination).unwrap();
     let target=platform::locate(&destination).unwrap();let source_stamp=manifest(&original,&Cancel::default()).unwrap();
     let retired=mutations::recycle(&original,&Cancel::default()).unwrap();
-    let saved=Saved{stamp:manifest(&retired.file,&Cancel::default()).unwrap(),shell:retired,original:original.path.clone(),parent:platform::locate(original.path.parent().unwrap()).unwrap()};
+    let saved=Saved{pair:None,stamp:manifest(&retired.file,&Cancel::default()).unwrap(),shell:retired,original:original.path.clone(),parent:platform::locate(original.path.parent().unwrap()).unwrap()};
     let id=IDS.fetch_add(1,Ordering::Relaxed);let bytes=source_stamp.iter().map(|s|s.size).sum::<u64>()*2;
     // Exact pre-v82 schema-1 shape: two same-volume actions implement one old
     // cross-volume MOVE. No unsafe coordinator MOVE is executed to build it.
-    f.c.undo.push(Transaction{authority:vec![platform::locate(original.path.parent().unwrap()).unwrap(),platform::locate(destination.parent().unwrap()).unwrap()],
+    f.c.undo.push(Transaction{cross_moves: Vec::new(), authority:vec![platform::locate(original.path.parent().unwrap()).unwrap(),platform::locate(destination.parent().unwrap()).unwrap()],
         relocations:vec![history::HistoryRelocation{source:original.clone(),destination:target.clone()}],command:FileCommand::Transfer(OperationKind::Move),
         completed:vec![],batch:false,id,inverse:vec![Inverse::Remove{file:target.clone(),stamp:manifest(&target,&Cancel::default()).unwrap()},Inverse::Restore(saved)],retained:bytes,blocked:false});
     f.c.seen.insert(id);f.c.retained=bytes;f.c.external_checkpoint().unwrap();
@@ -166,7 +166,7 @@ fn redo_proof_refused_everywhere(f:&mut Fixture,label:&str) {
     for entrypoint in 0..3 {
         let request=redo_proof_request(f,FileCommand::Redo);
         let report=match entrypoint {
-            0=>f.c.redo(&request,&Cancel::default(),|_|panic!("unproven Redo must not report progress")),
+            0=>f.c.redo(&request,&Cancel::default(),|_|panic!("{label}: unproven Redo must not report progress")),
             1=>f.c.run(&request,&Cancel::default(),|_|panic!(),|_|panic!()),
             _=>{let mut p=crate::preferences::Preferences::default();p.file_backup.enabled=true;
                 f.c.run_with_preferences(&request,&p,None,&Cancel::default(),|_|panic!(),|_|panic!()).report}
@@ -185,9 +185,9 @@ fn redo_proof_refused_everywhere(f:&mut Fixture,label:&str) {
 fn redo_proof_cross_fixture()->(Fixture,Transaction) {
     let f=Fixture::new();let source=f.source();let destination=f.peer.join("dst/owned.txt");fs::copy(&source.path,&destination).unwrap();
     let dest=platform::locate(&destination).unwrap();let receipt=mutations::recycle(&dest,&Cancel::default()).unwrap();
-    let saved=Saved{stamp:manifest(&receipt.file,&Cancel::default()).unwrap(),shell:receipt,original:destination.clone(),parent:platform::locate(destination.parent().unwrap()).unwrap()};
+    let saved=Saved{pair:None,stamp:manifest(&receipt.file,&Cancel::default()).unwrap(),shell:receipt,original:destination.clone(),parent:platform::locate(destination.parent().unwrap()).unwrap()};
     let stamp=manifest(&source,&Cancel::default()).unwrap();let retained=tree_bytes(&stamp);
-    let tx=Transaction{authority:vec![platform::locate(destination.parent().unwrap()).unwrap(),platform::locate(source.path.parent().unwrap()).unwrap()],
+    let tx=Transaction{cross_moves: Vec::new(), authority:vec![platform::locate(destination.parent().unwrap()).unwrap(),platform::locate(source.path.parent().unwrap()).unwrap()],
         relocations:vec![],command:FileCommand::Transfer(OperationKind::Move),completed:vec![],batch:false,id:IDS.fetch_add(1,Ordering::Relaxed),
         inverse:vec![Inverse::Remove{file:source,stamp},Inverse::Restore(saved)],retained,blocked:false};(f,tx)
 }
@@ -207,8 +207,8 @@ fn redo_proof_real_v80_failed_move_shape_keeps_undo_and_rejects_all_redo_routes(
     // v80 journal/objects are read-only and are never replayed.
     let mut f=Fixture::new();let source=f.source();let destination=f.peer.join("dst/owned.txt");fs::copy(&source.path,&destination).unwrap();let target=platform::locate(&destination).unwrap();
     let receipt=mutations::recycle(&source,&Cancel::default()).unwrap();let retained=fs::metadata(&destination).unwrap().len();
-    let saved=Saved{stamp:manifest(&receipt.file,&Cancel::default()).unwrap(),shell:receipt,original:source.path.clone(),parent:platform::locate(source.path.parent().unwrap()).unwrap()};
-    let id=IDS.fetch_add(1,Ordering::Relaxed);f.c.undo.push(Transaction{authority:vec![platform::locate(destination.parent().unwrap()).unwrap(),platform::locate(source.path.parent().unwrap()).unwrap()],
+    let saved=Saved{pair:None,stamp:manifest(&receipt.file,&Cancel::default()).unwrap(),shell:receipt,original:source.path.clone(),parent:platform::locate(source.path.parent().unwrap()).unwrap()};
+    let id=IDS.fetch_add(1,Ordering::Relaxed);f.c.undo.push(Transaction{cross_moves: Vec::new(), authority:vec![platform::locate(destination.parent().unwrap()).unwrap(),platform::locate(source.path.parent().unwrap()).unwrap()],
         relocations:vec![],command:FileCommand::Transfer(OperationKind::Move),completed:vec![],batch:false,id,
         inverse:vec![Inverse::Remove{file:target.clone(),stamp:manifest(&target,&Cancel::default()).unwrap()},Inverse::Restore(saved)],retained,blocked:false});
     f.c.seen.insert(id);f.c.retained=retained;let mut f=redo_proof_legacy(f,"legacy-failed-undo.jsonl");assert!(f.c.history_snapshot().can_undo);
@@ -254,7 +254,13 @@ fn redo_proof_unknown_origins_and_inconsistent_parent_or_relocation_evidence_are
         let undo=redo_proof_request(&f,FileCommand::Undo);complete(&f.run(&undo));
         let tx=f.c.redo.last_mut().unwrap();
         match case {
-            0=>{if let Inverse::MoveBack{parent,..}=&mut tx.inverse[0]{parent.path=f.root.join("dst");}},
+            0=>match &mut tx.inverse[0] {
+                Inverse::MoveBack{parent,..}|Inverse::MoveBackIdentity{parent,..}=>{
+                    assert_ne!(path_key(&parent.path),path_key(&f.root.join("dst")));
+                    parent.path=f.root.join("dst");
+                }
+                _=>panic!("expected a same-volume rename receipt"),
+            },
             1=>{tx.authority.retain(|p|path_key(&p.path)==path_key(&f.root));},
             _=>{tx.relocations[0].destination.path=f.root.join("other.txt");},
         }

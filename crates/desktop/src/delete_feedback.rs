@@ -109,6 +109,8 @@ pub(super) struct State {
     temporary: Option<Notice>,
     cards: Vec<Notice>,
     active: Option<u64>,
+    pub(super) locked_recycle: Option<FileRequest>,
+    pub(super) recycle_status: Option<(u64, String)>,
     // Map the initial recycle check to its confirmation. None means the
     // user cancelled. Only the UI copy of history uses this association.
     choices: std::collections::HashMap<u64, Option<u64>>,
@@ -166,12 +168,27 @@ impl State {
         });
     }
 
+    pub(super) fn take_locked_recycle(&mut self) -> Option<FileRequest> {
+        let request = self.locked_recycle.take()?;
+        // The dialog replaces the toast, never its durable history entry.
+        self.cards.retain(|card| card.id != request.captured.id);
+        Some(request)
+    }
+
     pub(super) fn started(&mut self, request: &FileRequest) {
+        self.locked_recycle = None;
         self.start(request.captured.id, &request.command, Some(request.captured.sources.len() as u64),
             request.captured.sources.first().map(target));
+        if matches!(request.command, FileCommand::Transfer(OperationKind::Move))
+            && request.captured.sources.iter().any(|s| s.id.volume != request.captured.target.id.volume)
+            && let Some(card) = self.cards.last_mut().filter(|card| card.id == request.captured.id)
+        {
+            card.title = tr("cross_move.checking").into();
+        }
     }
 
     pub(super) fn start(&mut self, id: u64, command: &FileCommand, total: Option<u64>, path: Option<String>) {
+        self.recycle_status = None;
         let Some(title) = stage_title(command) else { return; };
         self.hide_preflight(id);
         self.active = Some(id);
@@ -206,6 +223,13 @@ impl State {
         } else {
             self.cards.push(Notice::new(id, unsuccessful().into(), detail, true));
         }
+    }
+
+    pub(super) fn permission_retry_result(&mut self, id: u64, message: &str, success: bool) {
+        // Retain independent warnings (e.g. a second item too large for the bin).
+        self.cards.retain(|card| card.id != id || card.active || card.retained.is_some()
+            || card.retry.is_some() || card.explorer.is_some());
+        self.cards.push(Notice::new(id, message.to_owned(), String::new(), !success));
     }
 
     pub(super) fn settings_result(&mut self, title: String, details: String, error: bool) {
@@ -308,13 +332,19 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
     let completed = report.items.iter()
         .filter(|item| matches!(item.state, ItemState::Complete) && (!deletion || item.source_removed))
         .count() as u64;
+    // The coordinator returns a single, unbound failure when it rejects
+    // the entire selection before admission. No member is unaccounted for.
+    let rejected = matches!(report.command, FileCommand::Transfer(OperationKind::Move))
+        && report.changed.is_empty() && matches!(report.items.as_slice(), [item]
+            if !item.source_removed && !item.undoable && item.source.is_none()
+                && item.destination.is_none() && matches!(&item.state, ItemState::Failed(_) | ItemState::Cancelled));
     let unknown = report.items.iter().any(|item| matches!(item.state, ItemState::OutcomeUnknown(_))
         || (deletion && matches!(item.state, ItemState::Complete) && !item.source_removed))
-        || report.items.len() as u64 != total || total == 0;
-    let error = report.items.iter().find_map(|item| match &item.state {
-        ItemState::Failed(message) | ItemState::OutcomeUnknown(message) => Some(message.as_str()),
-        _ => None,
-    });
+        || (!rejected && report.items.len() as u64 != total) || total == 0;
+    let error = report.items.iter().find_map(crate::operation_feedback_model::file_failure);
+    let retained = matches!(report.command, FileCommand::Transfer(OperationKind::Move))
+        && report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled)
+            && !item.source_removed && item.destination.is_some() && item.undoable);
     let state = if unknown { tr("结果待核对") }
         else if completed == total { tr("已完成") }
         else if completed > 0 { tr("部分完成") }
@@ -330,7 +360,9 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
         card.path = report.items.iter().find(|item| matches!(item.state, ItemState::Failed(_) | ItemState::OutcomeUnknown(_)))
             .and_then(|item| item.source.as_ref()).map(target);
     }
-    card.result(title, error.unwrap_or_default().to_owned(), unknown || error.is_some());
+    let detail = error.map(|s| crate::operation_feedback_model::display_file_errors(s).into_owned())
+        .unwrap_or_else(|| if retained { tr("cross_move.retained").into() } else { String::new() });
+    card.result(title, detail, unknown || error.is_some() || retained);
     card.complete = !unknown && completed == total;
     card.completed_items = completed_items;
 }
@@ -373,15 +405,18 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         let mut retry=false;let mut details=String::new();
         let path = bad.and_then(|item| item.source.as_ref()).map(target);
         if let Some(i)=bad {
-            if !i.source_removed && matches!(&i.state, ItemState::Failed(e) if lock(e)) {
-                details.push_str(busy_hint()); details.push('\n');
-            }
             match &i.state {
+                ItemState::Failed(e) if crate::operation_feedback_model::recycle_in_use(i)
+                    || (!i.source_removed && lock(e)) => {
+                    details.push_str(busy_hint());
+                    // Keep the original identity and require an explicit, single-item retry.
+                    retry = total == 1 && matches_selection && r.operation == request.captured.id
+                        && matches!(request.command, FileCommand::Recycle) && matches!(r.command, FileCommand::Recycle)
+                        && !i.undoable && i.destination.is_none() && i.source.as_ref().is_some_and(confirmed_identity);
+                }
                 ItemState::Failed(e)=>{
                     if i.source_removed{details.push_str(unknown_hint());details.push('\n');}
-                    else if lock(e) {
-                        retry=total==1&&r.items.len()==1&&i.item==0&&i.source.is_some()&&i.source.as_ref()==request.captured.sources.first() && i.source.as_ref().is_some_and(|f|f.id.volume!=0&&f.id.object!=0);
-                    } else if denied(e) {details.push_str(access_hint());details.push('\n');}
+                    else if denied(e) {details.push_str(access_hint());details.push('\n');}
                     let friendly=crate::operation_feedback_model::recycle_error_details(r);
                     if let Some(reason) = crate::operation_feedback_model::retained_message(i) {
                         details.push_str(reason);
@@ -389,7 +424,9 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
                         details.push_str(if friendly.len() == 1 { &friendly[0] } else { e });
                     }
                 }
-                ItemState::OutcomeUnknown(_)=>details.push_str(unknown_hint()),
+                ItemState::OutcomeUnknown(e) => details.push_str(
+                    crate::operation_feedback_model::unconfirmed_recycle_message(e).unwrap_or_else(unknown_hint)
+                ),
                 ItemState::Cancelled=>details.push_str(tr("已取消")),
                 ItemState::Skipped=>details.push_str(tr("已跳过")),
                 ItemState::Complete=>details.push_str(unknown_hint()),
@@ -403,6 +440,7 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         if matches_selection {
             let files: Vec<_> = r.items.iter()
                 .filter(|item| crate::operation_feedback_model::recycle_native_refusal(item)
+                    || crate::operation_feedback_model::recycle_in_use(item)
                     || crate::operation_feedback_model::recycle_failure(item).is_some())
                 .filter_map(|item| item.source.as_ref().filter(|file| confirmed_identity(file)).cloned())
                 .collect();
@@ -444,6 +482,16 @@ impl Browser {
         let prefs = &self.preferences.read(cx).prefs.operations;
         let (progress, notify, enabled) = (prefs.show_progress, prefs.notify, prefs.show_notification_cards);
         let hub = self.operations.read(cx);
+        // A decision is part of the active operation even with passive notices
+        // disabled. Never replace it with a second "failed" toast.
+        if !self.operation_decision_open(cx)
+            && !(self.show_history && self.file_history_visible(cx))
+            && let Some((decision, running)) = hub.pending_elevation.as_ref().map(|p| (p, false))
+                .or_else(|| hub.elevation_running.as_ref().map(|(_, p)| (p, true)))
+            && decision.op.batch().is_some()
+        {
+            return self.permission_card(&decision.clone(), running, window, frame, cx);
+        }
         let local = hub.delete_feedback.cards.iter().filter(|notice| {
             if notice.active { progress } else { notice.error || notify }
         }).chain(hub.delete_feedback.temporary.iter())
@@ -520,7 +568,9 @@ impl Browser {
         let title = match live.map(|p| p.status) {
             Some(FileProgressStatus::Paused) => tr("已暂停").into(),
             Some(FileProgressStatus::CancelRequested) => tr("history.card.cancelling").into(),
+            _ if live.is_some_and(|p| p.phase == "cross-verify") => tr("cross_move.verifying").into(),
             _ if finishing => tr("正在校验并保存…").into(),
+            _ if n.kind == Some(FileOperationKind::Move) && live.is_some_and(|p|p.current_index.is_some()) => tr("正在移动").into(),
             _ => live.and_then(crate::operation_feedback_model::recycle_stage).map(String::from).unwrap_or(n.title),
         };
         let counts = if let Some(OperationProgressDetail::Steps { completed, total, .. }) =
@@ -613,12 +663,13 @@ impl Browser {
         }
         let can_retry = n.retry.is_some();
         if can_retry {
-            let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
+            let allowed = n.retry.as_ref().is_some_and(|request| self.operations.read(cx).allows_recycle_retry(request, cx));
             actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-retry", node: node + 8 },
                 tr("重试"), Tone::Neutral, allowed, move |host, cx| {
                 host.operations.update(cx,|h,cx|{
-                    if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() { return; }
-                    if let Some(mut request) = h.delete_feedback.take_retry(order) {
+                    if let Some(mut request) = h.delete_feedback.take_retry(order)
+                        && h.allows_recycle_retry(&request, cx)
+                    {
                         request.captured.id = next();
                         h.request(request, cx);
                     }
@@ -652,6 +703,45 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_move_rejection_is_localized_for_a_whole_selection() {
+        use fm_settings::localization::{Language, lookup};
+        let keys = [
+            "cross_move.checking", "cross_move.verifying", "cross_move.volume",
+            "cross_move.special", "cross_move.hard_links", "cross_move.permissions",
+            "cross_move.metadata_changed", "cross_move.budget", "cross_move.capacity",
+            "cross_move.stage", "cross_move.verify", "cross_move.retained",
+            "cross_move.history", "cross_move.legacy",
+        ];
+        for language in Language::ALL {
+            for key in keys {
+                let message = lookup(language, key).unwrap();
+                assert!(!message.trim().is_empty() && !message.contains("cross_move."));
+            }
+        }
+        let mut card = Notice::new(100, String::new(), String::new(), false);
+        card.total = Some(3);
+        let mut report = FileReport {
+            operation: 100, command: FileCommand::Transfer(OperationKind::Move),
+            items: vec![fm_contracts::ItemReceipt {
+                item: 0, source: None, destination: None, source_removed: false, undoable: false,
+                state: ItemState::Failed("cross_move.hard_links".into()),
+            }],
+            undo_depth: 0, changed: vec![],
+        };
+        finish_operation(&mut card, &report);
+        assert!(card.error && !card.complete && card.title.contains(tr("失败")));
+        assert_eq!(card.details, tr("cross_move.hard_links"));
+        report.items[0].state = ItemState::Failed(
+            "Cross-volume MOVE disabled: complete-tree attributes, compression, sparse extents, hard links and ACL fidelity are not implemented and verified; entire batch refused before admission".into()
+        );
+        finish_operation(&mut card, &report);
+        assert_eq!(card.details, tr("cross_move.legacy"));
+        report.items[0].state = ItemState::Cancelled;
+        finish_operation(&mut card, &report);
+        assert!(card.title.contains(tr("已取消")) && !card.complete && !card.error);
+    }
 
     #[test]
     fn capacity_check_yields_one_visible_outcome_without_editing_the_receipt() {

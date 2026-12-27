@@ -1,4 +1,4 @@
-//! The existing Shell mover owns mutation; keep every observed recovery location.
+//! Keep every observed recovery location for Shell and direct NTFS recycling.
 use super::*;
 use super::pinned_file::PinnedFile;
 use super::tree_manifest::Reader;
@@ -18,6 +18,46 @@ impl Coordinator {
 
     pub(super) fn saved_with_proof(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
         pinned: Option<&PinnedFile>, reader: Reader, cancel: &Cancel) -> io::Result<Retired> {
+        self.retire_checked(file, stamp, pinned, reader, cancel, |_| Ok(()))
+    }
+
+    pub(super) fn saved_guarded(&mut self, file:&LocatedFile, stamp:Vec<Stamp>, cancel:&Cancel,
+        mut guard:impl FnMut(&[Stamp])->io::Result<()>) -> io::Result<Retired> {
+        if !stamp.first().is_some_and(|root| root.directory) {
+            return self.retire_checked(file, stamp, None, Reader::default(), cancel, guard);
+        }
+        // The Shell can rewrite inherited permissions as soon as it recycles a
+        // directory. Use the existing checked, same-volume NTFS pair when
+        // possible. Revalidate both trees if Windows must take over.
+        let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
+        let _parent = self.target(&parent)?;
+        check(cancel)?;
+        if !verify_receipt(file, &stamp, cancel, None)? {
+            return Err(error(cross_move::VERIFY));
+        }
+        guard(&stamp)?;
+        if let Some(candidate) = platform::direct_recycle::Candidate::prepare_move(file, cancel)?
+            && let Some(pair) = self.place_direct(candidate, cancel)?
+        {
+            let shell = mutations::Recycled {
+                file: pair.item.clone(),
+                parsing: pair.item.path.to_str().expect("validated recycle path").to_owned(),
+            };
+            let stamp = relocate_manifest(&stamp, &shell.file);
+            let pair = cross_move::Pair::bind(pair, &stamp).ok().map(Box::new);
+            let verified = pair.is_some() && missing(&file.path)
+                && verify_receipt(&shell.file, &stamp, &Cancel::default(), None).unwrap_or(false);
+            return Ok(Retired {
+                saved: Saved { pair, shell, stamp, original:file.path.clone(), parent },
+                failure: (!verified).then(|| cross_move::VERIFY.to_owned()),
+            });
+        }
+        self.retire_checked(file, stamp, None, Reader::default(), cancel, guard)
+    }
+
+    fn retire_checked(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
+        pinned: Option<&PinnedFile>, reader: Reader, cancel: &Cancel,
+        guard: impl FnOnce(&[Stamp]) -> io::Result<()>) -> io::Result<Retired> {
         let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
         let _parent = self.target(&parent)?;
         check(cancel)?;
@@ -28,6 +68,7 @@ impl Coordinator {
         if !unchanged {
             return Err(error("object changed immediately before recycling; no mutation performed"));
         }
+        guard(&stamp)?;
         self.log_recycle_before(file, &stamp)?;
         let slot = self.reserve_recovery("recycle", file, &file.path, None, None, &stamp)?;
         let observation = mutations::recycle_observed(file, cancel);
@@ -71,7 +112,7 @@ impl Coordinator {
         let failure = self.recovery[slot].view.aggregate_failure.clone();
         self.log_recycled(file, &shell, &recycled_stamp, &failure)
             .map_err(|e| self.freeze_recovery(slot, e))?;
-        Ok(Retired { saved:Saved {shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
+        Ok(Retired { saved:Saved {pair:None,shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
     }
 
     pub(super) fn settle_recycle_observation(&mut self, slot: usize, observation: mutations::ShellObservation,
@@ -89,7 +130,7 @@ impl Coordinator {
                     .is_ok_and(|now| same_tree(stamp, &now, true)),
             };
             if retained {
-                self.recovery[slot].view.phase = "recycle refused; original identity and content verified".into();
+                self.recovery[slot].view.phase = recovery_state::RETAINED.into();
                 self.log_observation(slot)?;
                 return Err(refusal.retained_error());
             }
