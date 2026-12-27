@@ -61,7 +61,7 @@ if errorlevel 1 (
     )
 )
 
-rem --- 4. Build release (matching .github/workflows/package-windows.yml) ---
+rem --- 4. Build the desktop app and all local helpers by default ---
 set "CARGO_ARGS=--locked --release -p filesmate-rust --bin filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4"
 if not "%~1"=="" set "CARGO_ARGS=--locked --release %*"
 echo [INFO] Running: cargo build %CARGO_ARGS%
@@ -72,6 +72,10 @@ if errorlevel 1 (
 )
 
 echo.
+if "%~1"=="" (
+    cargo build --locked --release -p fm-platform-windows --bin fm-shell-menu-host --bin filesmate-ntfs-service -p fm-preview --bin filesmate-preview-worker -p fm-index --bin filesmate-index-worker -p fm-office-preview --bin filesmate-office-preview
+    if errorlevel 1 exit /b 1
+)
 echo [OK] Build succeeded.
 if exist "target\release\filesmate-rust.exe" (
     echo [OK] Output: %~dp0target\release\filesmate-rust.exe
