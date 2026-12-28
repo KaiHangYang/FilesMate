@@ -1,5 +1,20 @@
 use std::ops::Range;
 
+pub(super) fn rename_width(text_width: f32, inset: f32, viewport: f32) -> f32 {
+    // Two padded edges, the border and a little room for the caret.
+    let natural = text_width.ceil() + 2. * inset + 10.;
+    natural.clamp(56., 560.).min((viewport - 16.).max(56.))
+}
+
+#[test]
+fn rename_fits_measured_text_until_it_needs_to_wrap() {
+    assert_eq!(rename_width(0., 6., 900.), 56.);
+    assert_eq!(rename_width(39., 6., 900.), 61.);
+    assert_eq!(rename_width(233.5, 6., 900.), 256.);
+    assert_eq!(rename_width(800., 6., 900.), 560.);
+    assert_eq!(rename_width(800., 6., 280.), 264.);
+}
+
 pub(super) fn select_all(text: &str) -> Range<usize> {
     0..text.len()
 }

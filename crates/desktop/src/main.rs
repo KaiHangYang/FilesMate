@@ -6606,7 +6606,7 @@ impl Render for Browser {
             if let Some((_,input))=&self.functionality.label_edit {w.focus(&input.read(cx).focus);}
         }
         if std::mem::take(&mut self.functionality.focus_path) {self.focus_address(w,cx);}
-        self.sync_inline_rename(cx);
+        self.sync_inline_rename(w, cx);
         self.sync_collection(cx);
         self.synchronize_functionality(cx);
         self.file_tab_hover_tick(w,cx);

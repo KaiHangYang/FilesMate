@@ -366,25 +366,38 @@ impl Browser {
         (items,b.icons,b.actions)
     }
     fn main_blank_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
+        use workspace_host::pane_geometry::Axis;
         let directory=self.tabs[self.active].kind==TabKind::Directory;
         b.icons.insert(56630,Glyph::Add.into());
         b.icons.insert(56631,Glyph::View.into());
         b.icons.insert(56632,Glyph::Sort.into());
         let bookmark_root=self.tabs[self.active].view.as_ref().and_then(|v|v.root_file.clone());
         let bookmark_ready=directory && bookmark_root.is_some() && !self.tabs[self.active].unavailable && !self.tabs[self.active].relocating;
-        vec![
+        let mut items = vec![
             Item::submenu(56630,fm_settings::localization::tr("新建"),self.main_new_items(b,cx)).enabled(directory),
             Item::submenu(56631,fm_settings::localization::tr("查看"),self.main_context_view_items(b,cx)),
             Item::submenu(56632,fm_settings::localization::tr("排序"),self.main_sort_items(b,cx)),
             Item::separator(),
             b.item(56633,fm_settings::localization::tr("刷新"),Glyph::Refresh.into(),self.chrome_action_enabled("refresh",cx),None,|s,cx|s.refresh_active(cx)),
+        ];
+        if directory {
+            for (id, label, axis, icon) in [
+                (56636, tr("左右分屏"), Axis::X, Icon::PaneLayout(1)),
+                (56637, tr("上下分屏"), Axis::Y, Icon::PaneLayout(2)),
+            ] {
+                items.push(b.item(id, label, icon, workspace_host::can_split_here(self, axis),
+                    None, move |s, cx| workspace_host::split_here(s, axis, cx)));
+            }
+        }
+        items.extend([
             b.item(56634,fm_settings::localization::tr("粘贴"),Glyph::Paste.into(),directory && self.chrome_action_enabled("toolbar-paste",cx),None,|s,cx|s.paste_files(cx)),
             b.item(56635,fm_settings::localization::tr("添加书签"),Icon::Bookmark,bookmark_ready,None,move|s,cx| {
                 if s.tabs[s.active].view.as_ref().and_then(|v|v.root_file.as_ref())==bookmark_root.as_ref() {
                     s.bookmark_current(cx);
                 }
             }),
-        ]
+        ]);
+        items
     }
     fn main_new_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
         let state = self.chrome_action_state("toolbar-new-folder", cx);

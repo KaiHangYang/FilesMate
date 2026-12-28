@@ -135,6 +135,15 @@ impl Default for Geometry {
     }
 }
 impl Geometry {
+    /// The inline editor starts inside the tile's four-DIP horizontal padding.
+    pub fn rename_offset(self, index: usize, width: f32) -> f32 {
+        if self.kind != LayoutKind::Icons { return 0.; }
+        let column = index % self.columns.max(1);
+        let left = column as f32 * (self.item_width + self.gap);
+        let centered = left + (self.item_width - width) / 2.;
+        centered.clamp(4., (self.viewport_width - width - 4.).max(4.)) - left - 4.
+    }
+
     pub fn new(
         kind: LayoutKind,
         width: f32,
@@ -642,5 +651,15 @@ mod tests {
         assert_eq!(tree_indent(1), 14.);
         assert_eq!(tree_indent(40) - tree_indent(39), 8.);
         assert_eq!(tree_indent(u32::MAX), 1096.);
+    }
+
+    #[test]
+    fn rename_stays_in_the_icon_pane_at_both_edges_and_centers_in_between() {
+        let g = Geometry { kind: LayoutKind::Icons, viewport_width: 600., columns: 6,
+            item_width: 92., gap: 8., ..Default::default() };
+        let left = |index| (index % 6) as f32 * 100. + 4. + g.rename_offset(index, 300.);
+        assert_eq!(left(6), 4.);
+        assert_eq!(left(8), 96.);
+        assert_eq!(left(11), 296.);
     }
 }

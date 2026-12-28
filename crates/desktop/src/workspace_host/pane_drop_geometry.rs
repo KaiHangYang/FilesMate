@@ -66,7 +66,56 @@ fn plan_at_edge(state: &State, width: f32, height: f32, x: f32, y: f32, threshol
         return Some(DropPlan { geometry, preview: grid.panels[quadrant], target, edge });
     }
 
+    split_at(state, width, height, target, edge)
+}
+
+/// A local split may only subdivide the requested pane. Unlike a tab drop,
+/// it must never redistribute three existing sessions among arbitrary quadrants.
+pub(super) fn local_split(state: &State, width: f32, height: f32, target: usize, axis: Axis) -> Option<DropPlan> {
+    let edge = match axis { Axis::X => Edge::Right, Axis::Y => Edge::Bottom };
+    let mut plan = split_at(state, width, height, target, edge)?;
+    if matches!(plan.geometry.layout, Layout::ThreeColumns | Layout::ThreeRows) {
+        // Keep the old bar fixed, accounting for the extra DIP taken by the new bar.
+        let current = state.geometry(width, height);
+        let extent = if axis == Axis::X { width } else { height };
+        let gap = super::pane_geometry::BAR_WIDTH;
+        let usable = extent - 2. * gap;
+        if usable <= 0. { return None; }
+        let old = current.dividers[0].center() - gap / 2.;
+        plan.geometry.ratios = if state.order[0] == target {
+            let end = (old - gap) / usable;
+            [end / 2., end]
+        } else {
+            let start = old / usable;
+            [start, (1. + start) / 2.]
+        };
+        let next = plan.geometry.geometry(width, height);
+        let preserved = usize::from(state.order[0] == target);
+        if (next.dividers[preserved].center() - current.dividers[0].center()).abs() > 0.001 {
+            return None;
+        }
+        plan.preview = next.panels[2];
+    }
+    Some(plan)
+}
+
+fn split_at(state: &State, width: f32, height: f32, target: usize, edge: Edge) -> Option<DropPlan> {
+    let count = state.layout.count();
     let position = state.order[..count].iter().position(|&slot| slot == target)?;
+    if count == 3 {
+        let [a, b, c, _] = state.order;
+        let [outer, inner] = state.ratios;
+        let (order, ratios) = match (state.layout, position, edge) {
+            (Layout::LeftOneRightTwo, 0, Edge::Bottom) => ([a, b, 3, c], [outer, inner]),
+            (Layout::LeftTwoRightOne, 2, Edge::Bottom) => ([a, c, b, 3], [outer, inner]),
+            (Layout::TopOneBottomTwo, 0, Edge::Right) => ([a, 3, b, c], [inner, outer]),
+            (Layout::TopTwoBottomOne, 2, Edge::Right) => ([a, b, c, 3], [inner, outer]),
+            _ => return None,
+        };
+        let geometry = State { layout: Layout::FourGrid, order, ratios, active: 3 };
+        let preview = geometry.geometry(width, height).panels[3];
+        return Some(DropPlan { geometry, preview, target, edge });
+    }
     let mut order = state.order[..count].to_vec();
     order.insert(position + usize::from(edge.after()), count);
     let mut geometry = state.clone();
@@ -98,6 +147,76 @@ fn plan_at_edge(state: &State, width: f32, height: f32, x: f32, y: f32, threshol
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_splits_follow_the_clicked_slot_and_only_complete_aligned_grids() {
+        for (layout, axis, branches) in [
+            (Layout::LeftRight, Axis::Y, [Layout::LeftTwoRightOne, Layout::LeftOneRightTwo]),
+            (Layout::TopBottom, Axis::X, [Layout::TopTwoBottomOne, Layout::TopOneBottomTwo]),
+        ] {
+            let other = if axis == Axis::X { Axis::Y } else { Axis::X };
+            let first = local_split(&State::default(), 1600., 1000., 0, other).unwrap();
+            assert_eq!(first.geometry.layout, layout);
+            for order in [[0, 1, 2, 3], [1, 0, 2, 3]] {
+                let state = State { layout, order, ratios: [0.38, 0.5], ..State::default() };
+                for (pos, expected) in branches.into_iter().enumerate() {
+                    let target = order[pos];
+                    let whole = order[1 - pos];
+                    let mut t = local_split(&state, 1600., 1000., target, axis).unwrap().geometry;
+                    assert_eq!(t.layout, expected);
+                    assert_eq!(t.active, 2);
+                    t.ratios[1] = 0.64;
+                    let before = t.geometry(1600., 1000.);
+                    assert_eq!(before.panels[whole], state.geometry(1600., 1000.).panels[whole]);
+                    for slot in 0..3 {
+                        assert!(local_split(&t, 1600., 1000., slot, other).is_none());
+                        let plan = local_split(&t, 1600., 1000., slot, axis);
+                        if slot != whole { assert!(plan.is_none()); continue; }
+                        let grid = plan.unwrap().geometry;
+                        assert_eq!(grid.layout, Layout::FourGrid);
+                        assert_eq!(grid.active, 3);
+                        let after = grid.geometry(1600., 1000.);
+                        for unchanged in [target, 2] {
+                            assert_eq!(before.panels[unchanged], after.panels[unchanged]);
+                        }
+                        assert_eq!(after.panels[whole].x, before.panels[whole].x);
+                        assert_eq!(after.panels[whole].y, before.panels[whole].y);
+                        for i in 0..4 {
+                            for dir in [Axis::X, Axis::Y] {
+                                assert!(local_split(&grid, 1600., 1000., i, dir).is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_splits_keep_the_neighbour_fixed_or_decline() {
+        for (layout, axis, triple) in [
+            (Layout::LeftRight, Axis::X, Layout::ThreeColumns),
+            (Layout::TopBottom, Axis::Y, Layout::ThreeRows),
+        ] {
+            let mut state = State { layout, order: [1, 0, 2, 3], ratios: [0.4, 0.5], ..State::default() };
+            for slot in 0..2 {
+                let next = local_split(&state, 1600., 1000., slot, axis).unwrap().geometry;
+                assert_eq!(next.layout, triple);
+                let a = state.geometry(1600., 1000.).panels[1 - slot];
+                let b = next.geometry(1600., 1000.).panels[1 - slot];
+                assert!((a.x - b.x).abs() + (a.y - b.y).abs()
+                    + (a.width - b.width).abs() + (a.height - b.height).abs() < 0.001);
+                for i in 0..3 {
+                    for dir in [Axis::X, Axis::Y] {
+                        assert!(local_split(&next, 1600., 1000., i, dir).is_none());
+                    }
+                }
+            }
+            state.ratios[0] = 0.18;
+            assert!(local_split(&state, 1600., 1000., 1, axis).is_none());
+            assert!(local_split(&state, 1600., 1000., 0, axis).is_some());
+        }
+    }
 
     #[test]
     fn all_four_edges_create_the_new_slot_on_that_side() {

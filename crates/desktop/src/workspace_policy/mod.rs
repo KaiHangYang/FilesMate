@@ -463,7 +463,7 @@ impl Browser {
     pub(crate) fn directory_display_count(&self, count: usize) -> usize {
         count.saturating_add(usize::from(self.inline_create_visible()))
     }
-    pub(crate) fn sync_inline_rename(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_inline_rename(&mut self, w: &Window, cx: &mut Context<Self>) {
         // Wait for authoritative Clear feedback; never repaint old selections away locally.
         if self.workspace_policy.inline_create.is_some() && !self.workspace_policy.inline_create_ready {
             let tab=&self.tabs[self.active];
@@ -494,7 +494,16 @@ impl Browser {
             }
             stale
         });
-        if stale { self.cancel_inline_rename("view-change", false, cx); }
+        if stale {
+            self.cancel_inline_rename("view-change", false, cx);
+        } else if self.workspace_policy.inline_rename.is_some() {
+            let viewport = self.tabs[self.active].geometry.viewport_width;
+            let input = self.name_input.read(cx);
+            let width = input.measure_rename_width(viewport, w, cx);
+            if input.rename_width != Some(width) {
+                self.name_input.update(cx, |input, _| input.rename_width = Some(width));
+            }
+        }
     }
     /// Read the captured identity off the UI thread; a directory containing dots is never a file stem.
     pub(crate) fn begin_policy_rename(&mut self, request: FileRequest, cx: &mut Context<Self>) {
@@ -564,6 +573,7 @@ impl Browser {
                         host.name_input.update(cx, |input, cx| {
                             input.role = if inline { input::InputRole::InlineName } else { input::InputRole::Standard };
                             input.inline_name_size = inline.then_some(inline_name_size);
+                            input.rename_width = None;
                             input.buffer.text = name;
                             input.buffer.selection = selection;
                             input.buffer.anchor = 0;

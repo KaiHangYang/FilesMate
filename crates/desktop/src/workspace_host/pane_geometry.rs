@@ -80,6 +80,12 @@ pub struct Grab {
     offset: f32,
 }
 impl Divider {
+    pub fn coordinate(self, x: f32, y: f32) -> f32 {
+        match self.axis {
+            Axis::X => x,
+            Axis::Y => y,
+        }
+    }
     pub fn center(self) -> f32 {
         crate::sidebar::splitter::geometry::bar_center(self.axis, self.rect)
     }
@@ -103,9 +109,30 @@ pub struct Geometry {
     pub dividers: Vec<Divider>,
 }
 impl Geometry {
-    /// Matches the paint order: the primary divider owns a shared T junction.
-    pub fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Option<Divider> {
-        self.dividers.iter().copied().find(|d| d.hit_rect(width, height).contains(x, y))
+    /// A T's shorter bar ends at the main bar, so use center lines, not rectangle overlap.
+    pub fn junction(&self, width: f32, height: f32) -> Option<Rect> {
+        let [a, b] = self.dividers.as_slice() else { return None };
+        let (x, y) = match (a.axis, b.axis) {
+            (Axis::X, Axis::Y) => (a.center(), b.center()),
+            (Axis::Y, Axis::X) => (b.center(), a.center()),
+            _ => return None,
+        };
+        let left = (x - HIT_WIDTH).max(0.);
+        let top = (y - HIT_WIDTH).max(0.);
+        Some(Rect::new(left, top, (x + HIT_WIDTH).min(width) - left,
+            (y + HIT_WIDTH).min(height) - top))
+    }
+
+    pub fn grab_at(&self, width: f32, height: f32, x: f32, y: f32) -> [Option<Grab>; 2] {
+        let both = self.junction(width, height).is_some_and(|r| r.contains(x, y));
+        let mut grabs = [None; 2];
+        for d in &self.dividers {
+            if both || d.hit_rect(width, height).contains(x, y) {
+                grabs[d.index] = d.grab(d.coordinate(x, y));
+                if !both { break; }
+            }
+        }
+        grabs
     }
 }
 #[derive(Clone, Debug)]
@@ -330,6 +357,14 @@ impl State {
         }
         result
     }
+    pub fn drag_to(&mut self, geometry: &Geometry, grabs: [Option<Grab>; 2], x: f32, y: f32) {
+        for &divider in &geometry.dividers {
+            if let Some(anchor) = grabs[divider.index] {
+                self.drag_grab(divider, divider.coordinate(x, y), anchor);
+            }
+        }
+    }
+
     /// Preserve the exact point grabbed inside the broad transparent target, avoiding a jump.
     pub fn drag_grab(&mut self, divider: Divider, coordinate: f32, grab: Grab) {
         if divider.index == grab.index {
@@ -377,6 +412,46 @@ mod tests {
     use super::*;
     fn area(r: Rect) -> f32 {
         r.width * r.height
+    }
+    #[test]
+    fn junction_drag_keeps_both_offsets_and_clamps_axes_independently() {
+        for layout in [
+            Layout::FourGrid, Layout::LeftOneRightTwo, Layout::LeftTwoRightOne,
+            Layout::TopOneBottomTwo, Layout::TopTwoBottomOne,
+        ] {
+            let mut state = State { layout, ratios: [0.42, 0.58], ..Default::default() };
+            let g = state.geometry(1200., 800.);
+            let center = |axis| g.dividers.iter().find(|d| d.axis == axis).unwrap().center();
+            let (x, y) = (center(Axis::X) - 6., center(Axis::Y) + 5.);
+            let grabs = g.grab_at(1200., 800., x, y);
+            assert!(grabs.iter().all(Option::is_some));
+            for (dx, dy) in [(0., 0.), (64., -52.), (-2000., 35.), (20., 2000.)] {
+                let current = state.geometry(1200., 800.);
+                state.drag_to(&current, grabs, x + dx, y + dy);
+                for d in state.geometry(1200., 800.).dividers {
+                    let expected = match d.axis {
+                        Axis::X => (center(Axis::X) + dx).clamp(240.5, 959.5),
+                        Axis::Y => (center(Axis::Y) + dy).clamp(140.5, 659.5),
+                    };
+                    assert!((d.center() - expected).abs() < 0.001, "{layout:?}");
+                }
+            }
+            let primary = g.dividers[0];
+            let point = match primary.axis {
+                Axis::X => (primary.center(), 20.),
+                Axis::Y => (20., primary.center()),
+            };
+            assert!(matches!(g.grab_at(1200., 800., point.0, point.1), [Some(_), None]));
+        }
+    }
+
+    #[test]
+    fn parallel_bars_never_create_a_junction() {
+        for layout in [Layout::Single, Layout::LeftRight, Layout::TopBottom,
+            Layout::ThreeRows, Layout::ThreeColumns] {
+            let g = State { layout, ..Default::default() }.geometry(1200., 800.);
+            assert!(g.junction(1200., 800.).is_none());
+        }
     }
     #[test]
     fn layout_shortcut_returns_to_single_from_every_split_without_resetting_ratios() {

@@ -1526,6 +1526,10 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `ns-resize`
     ResizeUpDown,
 
+    /// Windows four-way sizing cursor.
+    #[cfg(target_os = "windows")]
+    ResizeAll,
+
     /// A resize cursor directing up-left and down-right
     /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpLeftDownRight,

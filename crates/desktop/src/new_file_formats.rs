@@ -103,6 +103,7 @@ impl Browser {
                 });
                 self.name_input.update(cx, |input, cx| {
                     input.role = crate::input::InputRole::InlineName;
+                    input.rename_width = None;
                     input.inline_name_size = Some(self.tabs[self.active].geometry.name_size);
                     input.buffer.text = name.clone();
                     let end = input.buffer.text.len() - extension_len;
@@ -146,10 +147,25 @@ impl Browser {
         }else{crate::ui_style::Metrics::new(t).input_height};
         let compact_error=self.tabs[self.active].geometry.kind!=crate::views::LayoutKind::Icons
             && self.validate_new_file_submission(cx).is_err();
+        let expanded = input.rename_width.filter(|_| self.workspace_policy.inline_rename.is_some());
         let input=crate::semantic::element(self.name_input.clone(),7,parent,
             fm_platform_windows::accessibility::Role::TextInput,fm_settings::localization::tr("重命名"),
             Some(crate::semantic::Route::Input(crate::semantic::InputKind::Name)),Some(self.name_input.read(cx).focus.clone()),frame)
             .value(self.name_input.read(cx).buffer.text.clone());
+        if let Some(width) = expanded {
+            // Only the placeholder participates in the virtualized row's layout.
+            let tab = &self.tabs[self.active];
+            let index = tab.view.as_ref().and_then(|view| view.primary_index).unwrap_or(0);
+            let dx = tab.geometry.rename_offset(index, width);
+            let editor = div().relative().flex_none().w(px(width)).occlude()
+                .rounded(px(5.)).shadow_md().bg(rgb(t.panel)).child(input)
+                .child(canvas(move |rect, _, _| bounds.set(Some(rect)), |_, _, _, _| {})
+                    .absolute().top_0().left_0().size_full());
+            return div().relative().w_full().min_w_0().h(px(height)).flex_none()
+                .child(deferred(anchored().offset(point(px(dx), px(0.)))
+                    .snap_to_window_with_margin(px(8.)).child(editor)).with_priority(7))
+                .into_any_element();
+        }
         div().relative().w_full().min_w_0().h(px(height)).flex_none()
             .child(div().w_full().when(compact_error,|d|d.pr(px(92.))).child(input))
             .child(canvas(move|rect,_,_|{bounds.set(Some(rect));},|_,_,_,_|{})
@@ -199,7 +215,8 @@ impl Browser {
         // This overlay remains inside the draft's column, without changing the list band's height.
         let width=f32::from(bounds.size.width).min(200.);
         let height=(t.details_font_size*1.5).ceil()+4.;
-        let icon_view=self.tabs[self.active].geometry.kind==crate::views::LayoutKind::Icons;
+        let icon_view=self.tabs[self.active].geometry.kind==crate::views::LayoutKind::Icons
+            || self.workspace_policy.inline_rename.is_some();
         let left=if icon_view {f32::from(bounds.left())}else{f32::from(bounds.right())-width.min(88.)};
         let width=if icon_view {width}else{width.min(88.)};
         let top=if icon_view {f32::from(bounds.bottom())+2.}else{f32::from(bounds.top())};

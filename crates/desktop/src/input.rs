@@ -1,6 +1,9 @@
 use fm_contracts::{TextBuffer, ThemeSnapshot};
 use gpui::{prelude::*, *};
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+#[path = "rename_rows.rs"]
+mod rename_rows;
+use rename_rows::RenameRows;
 #[path = "pdf_input_geometry.rs"]
 mod pdf_input_geometry;
 #[path = "input_edit.rs"]
@@ -36,6 +39,8 @@ pub struct Input {
     placeholder: SharedString,
     query_target: Option<Range<usize>>,
     line: Option<ShapedLine>,
+    pub(crate) rename_width: Option<f32>,
+    wrapped: Option<Rc<RenameRows>>,
     bounds: Option<Bounds<Pixels>>,
     scroll: Pixels,
     blur: Option<Subscription>,
@@ -46,7 +51,7 @@ pub struct Input {
     caret_period: Option<std::time::Duration>,
     caret_focused: bool,
     pointer_anchor: Option<usize>,
-    pointer_x: Option<Pixels>,
+    pointer_position: Option<Point<Pixels>>,
     pointer_capture: isize,
     pointer_task: Option<Task<()>>,
     pub(crate) validation_error: Option<(String, fm_contracts::UiText)>,
@@ -110,13 +115,15 @@ impl Input {
             placeholder: placeholder.to_owned().into(),
             query_target: None,
             line: None,
+            rename_width: None,
+            wrapped: None,
             bounds: None,
             scroll: px(0.),
             blur: None,
             focus_change: None,
             caret_activation: None,
             caret: Default::default(), caret_task: None, caret_focused: false,
-            pointer_anchor: None, pointer_x: None, pointer_capture: 0, pointer_task: None, validation_error: None,
+            pointer_anchor: None, pointer_position: None, pointer_capture: 0, pointer_task: None, validation_error: None,
             native_composition: None,
             search_context_menu: false,
             edit_menu: None,
@@ -131,18 +138,19 @@ impl Input {
     fn stop_pointer(&mut self) {
         if self.pointer_anchor.is_some() {crate::record(serde_json::json!({"event":"input_drag_stop","selection":[self.buffer.selection.start,self.buffer.selection.end],"scroll":f32::from(self.scroll)}));}
         self.pointer_anchor = None;
-        self.pointer_x = None;
+        self.pointer_position = None;
         self.pointer_task = None;
     }
-    fn update_pointer_selection(&mut self, x: Pixels, advance: bool, cx: &mut Context<Self>) -> bool {
+    fn update_pointer_selection(&mut self, p: Point<Pixels>, advance: bool, cx: &mut Context<Self>) -> bool {
         let Some(anchor) = self.pointer_anchor else { return false; };
-        let (Some(bounds), Some(line)) = (self.bounds, self.line.as_ref()) else { return false; };
+        let Some(bounds) = self.bounds else { return false; };
+        let x = p.x;
         let previous_scroll = self.scroll;
-        if advance {
+        if advance && let Some(line) = self.line.as_ref() {
             self.scroll = px(input_edit::drag_scroll(f32::from(self.scroll), f32::from(x-bounds.left()),
                 f32::from(bounds.size.width), f32::from(line.width)));
         }
-        let caret = self.buffer.clamp(line.closest_index_for_x(x-bounds.left()+self.scroll));
+        let Some(caret) = self.index_at(p) else { return false; };
         let (selection, anchor) = input_edit::selection_from_anchor(&self.buffer.text,anchor,caret);
         let changed = self.buffer.selection != selection;
         self.buffer.selection = selection; self.buffer.anchor = anchor;
@@ -159,7 +167,7 @@ impl Input {
             Timer::after(std::time::Duration::from_millis(16)).await;
             let keep = owner.update(cx,|s,cx| {
                 if s.retired {
-                    s.pointer_anchor=None; s.pointer_x=None; return false;
+                    s.pointer_anchor=None; s.pointer_position=None; return false;
                 }
                 // Losing capture stops timed scrolling, but preserves the anchor until
                 // queued move/up events finish. Never let an OS observation erase them.
@@ -167,8 +175,8 @@ impl Input {
                     crate::record(serde_json::json!({"event":"input_drag_capture_lost"}));
                     return false;
                 }
-                let Some(x)=s.pointer_x else {return false;};
-                s.update_pointer_selection(x,true,cx)
+                let Some(position) = s.pointer_position else {return false;};
+                s.update_pointer_selection(position,true,cx)
             }).unwrap_or(false);
             if !keep {break;}
         }));
@@ -232,6 +240,39 @@ impl Input {
             InputRole::QuickQuery => crate::ui_style::Metrics::new(t).quick_query_size,
         }
     }
+    pub(crate) fn measure_rename_width(&self, viewport: f32, w: &Window, cx: &App) -> f32 {
+        let theme = self.theme.read(cx);
+        let text = &self.buffer.text;
+        let runs = self.text_runs(text.len(), crate::ui_style::font(theme), rgb(theme.text).into());
+        let layout = w.text_system().layout_line(text, px(self.font_size(cx)), &runs, None);
+        input_edit::rename_width(f32::from(layout.width), INLINE_NAME_INSET, viewport)
+    }
+    fn caret_index(&self) -> usize {
+        let range = &self.buffer.selection;
+        if self.buffer.anchor == range.end { range.start } else { range.end }
+    }
+    fn index_at(&self, p: Point<Pixels>) -> Option<usize> {
+        let local = p - self.bounds?.origin;
+        let i = if let Some(rows) = &self.wrapped {
+            rows.index(local)
+        } else {
+            self.line.as_ref()?.closest_index_for_x(local.x + self.scroll)
+        };
+        Some(self.buffer.clamp(i))
+    }
+    fn text_runs(&self, len: usize, font: Font, color: Hsla) -> Vec<TextRun> {
+        let base = TextRun { len, font, color, background_color: None, underline: None, strikethrough: None };
+        let Some(r) = &self.buffer.marked else { return vec![base] };
+        [
+            TextRun { len: r.start, ..base.clone() },
+            TextRun {
+                len: r.end - r.start,
+                underline: Some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
+                ..base.clone()
+            },
+            TextRun { len: len - r.end, ..base },
+        ].into_iter().filter(|run| run.len > 0).collect()
+    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let command = k.modifiers.control || k.modifiers.platform;
@@ -285,6 +326,13 @@ impl Input {
                     self.buffer.selection = at.min(next)..at.max(next);
                 }
                 self.buffer.replace(None, "", false, None);
+            }
+            "up" | "down" if self.wrapped.is_some() => {
+                let rows = self.wrapped.as_ref().unwrap();
+                let next = rows.vertical(self.caret_index(), k.key == "down");
+                let anchor = if k.modifiers.shift { self.buffer.anchor } else { next };
+                (self.buffer.selection, self.buffer.anchor) =
+                    input_edit::selection_from_anchor(&self.buffer.text, anchor, next);
             }
             "left" | "right" | "home" | "end" => {
                 if let Some((selection, anchor)) = input_edit::move_cursor(
@@ -396,6 +444,9 @@ impl EntityInputHandler for Input {
     ) -> Option<Bounds<Pixels>> {
         let requested = r.clone();
         let r = self.buffer.range_from_utf16(r);
+        if let Some(rows) = &self.wrapped {
+            return Some(rows.range_bounds(bounds, r));
+        }
         let line = self.line.as_ref()?;
         let result = Bounds::from_corners(
             point(
@@ -418,11 +469,7 @@ impl EntityInputHandler for Input {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let b = self.bounds?;
-        let i = self
-            .line
-            .as_ref()?
-            .closest_index_for_x(p.x - b.left() + self.scroll);
+        let i = self.index_at(p)?;
         Some(self.buffer.to_utf16(i))
     }
 }
@@ -458,6 +505,10 @@ impl Render for Input {
         }
         self.sync_caret(w,cx);
         let t = self.theme.read(cx).clone();
+        let expanded = self.rename_width.filter(|_| self.role == InputRole::InlineName);
+        let rows = expanded.and_then(|width| RenameRows::shape(self, width, w, cx)).map(Rc::new);
+        let line_height = (self.font_size(cx) * 1.5).ceil();
+        let text_height = rows.as_ref().map_or(line_height, |rows| f32::from(rows.text_height()));
         div()
             .id("input")
             .track_focus(&self.focus)
@@ -474,7 +525,7 @@ impl Render for Input {
                     crate::chrome_ui::metrics(&t).input_height - 2.
                 }
             } else if self.role == InputRole::InlineName {
-                (self.font_size(cx) * 1.5).ceil() + 4.
+                text_height + if expanded.is_some() { 10. } else { 4. }
             } else if self.role == InputRole::SettingsQuery { crate::ui_style::Typography::CONTROL_HEIGHT
             } else if self.role == InputRole::SettingsOverviewControl {
                 self.settings_overview_metrics.map_or(crate::ui_style::Typography::CONTROL_HEIGHT, |m| m.1)
@@ -489,7 +540,7 @@ impl Render for Input {
             .flex()
             .items_center()
             .overflow_hidden()
-            .rounded(px(if self.role == InputRole::PreviewFind { crate::ui_style::CornerRadii::new(&t).control
+            .rounded(px(if expanded.is_some() { 5. } else if self.role == InputRole::PreviewFind { crate::ui_style::CornerRadii::new(&t).control
             } else if self.role == InputRole::PdfControl { 13.
             } else if self.chrome && self.role != InputRole::ChromeField {
                 crate::ui_style::Metrics::new(&t).address_radius
@@ -499,7 +550,7 @@ impl Render for Input {
             .when(!matches!(self.role, InputRole::QuickQuery | InputRole::ChromeField | InputRole::SettingsQuery)
                 && (!matches!(self.role, InputRole::PreviewFind | InputRole::PdfControl) || self.chrome), |d| d.bg(crate::ui_style::surface(&t, t.panel)))
             .when(self.chrome && self.role != InputRole::ChromeField, |d| d.border_1()
-                .border_color(if matches!(self.role, InputRole::PreviewFind | InputRole::PdfControl) && self.focus.is_focused(w) {
+                .border_color(if expanded.is_some() { rgb(t.accent).into() } else if matches!(self.role, InputRole::PreviewFind | InputRole::PdfControl) && self.focus.is_focused(w) {
                     rgb(t.accent).into()
                 } else if self.role == InputRole::PdfControl {
                     rgba((t.border << 8) | 0xa8)
@@ -534,8 +585,7 @@ impl Render for Input {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     w.focus(&s.focus);
                     s.caret.reset(std::time::Instant::now());
-                    if let (Some(b), Some(l)) = (s.bounds, s.line.as_ref()) {
-                        let caret = s.buffer.clamp(l.closest_index_for_x(e.position.x - b.left() + s.scroll));
+                    if let Some(caret) = s.index_at(e.position) {
                         let anchor = if e.modifiers.shift { s.buffer.anchor } else { caret };
                         let (selection, anchor) = input_edit::selection_from_anchor(
                             &s.buffer.text, anchor, caret,
@@ -546,7 +596,7 @@ impl Render for Input {
                     }
                     crate::record(serde_json::json!({"event":"input_drag_start","x":f32::from(e.position.x),"anchor":s.pointer_anchor,"focused":s.caret_focused}));
                     s.pointer_capture=unsafe { GetCapture() };
-                    s.pointer_x=Some(e.position.x);
+                    s.pointer_position=Some(e.position);
                     s.start_pointer_timer(cx);
                     if s.role == InputRole::InlineName { cx.stop_propagation(); }
                     cx.notify();
@@ -557,13 +607,13 @@ impl Render for Input {
                 crate::ui_style::glyph(crate::ui_catalog::Glyph::Search, 16., t.muted)
                     .mr(px(t.gap * 0.75))
             ))
-            .child(InputElement(cx.entity()))
+            .child(InputElement(cx.entity(), rows))
             .children(self.edit_menu_overlay(w))
     }
 }
-pub struct InputElement(Entity<Input>);
+pub struct InputElement(Entity<Input>, Option<Rc<RenameRows>>);
 pub struct PaintState {
-    line: ShapedLine,
+    line: Option<ShapedLine>,
     scroll: Pixels,
     text_y_offset: Pixels,
     selection: Option<PaintQuad>,
@@ -595,7 +645,9 @@ impl Element for InputElement {
         style.size.width = relative(1.).into();
         let input = self.0.read(cx);
         style.min_size.width = px(0.).into();
-        style.size.height = px((input.font_size(cx) * 1.5).ceil()).into();
+        style.size.height = self.1.as_ref().map_or_else(
+            || px((input.font_size(cx) * 1.5).ceil()), |rows| rows.text_height(),
+        ).into();
         (w.request_layout(style, [], cx), ())
     }
     fn prepaint(
@@ -609,6 +661,13 @@ impl Element for InputElement {
     ) -> PaintState {
         let i = self.0.read(cx);
         let t = i.theme.read(cx);
+        if let Some(rows) = &self.1 {
+            let at = i.caret_index();
+            return PaintState {
+                line: None, scroll: px(0.), text_y_offset: px(0.), selection: None,
+                cursor: fill(rows.range_bounds(bounds, at..at), rgb(t.accent)),
+            };
+        }
         let content: SharedString = if i.buffer.text.is_empty() {
             if i.query_target.is_some() { i.placeholder.clone() }
             else { fm_settings::localization::placeholder(i.placeholder.as_ref()).into() }
@@ -616,45 +675,8 @@ impl Element for InputElement {
             i.buffer.text.clone().into()
         };
         let style = w.text_style();
-        let base = TextRun {
-            len: content.len(),
-            font: style.font(),
-            color: rgb(if i.buffer.text.is_empty() {
-                t.muted
-            } else {
-                t.text
-            })
-            .into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(r) = &i.buffer.marked {
-            vec![
-                TextRun {
-                    len: r.start,
-                    ..base.clone()
-                },
-                TextRun {
-                    len: r.end - r.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(base.color),
-                        thickness: px(1.),
-                        wavy: false,
-                    }),
-                    ..base.clone()
-                },
-                TextRun {
-                    len: content.len() - r.end,
-                    ..base
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect()
-        } else {
-            vec![base]
-        };
+        let color = rgb(if i.buffer.text.is_empty() { t.muted } else { t.text });
+        let runs = i.text_runs(content.len(), style.font(), color.into());
         let hint_only = i.query_target.is_some() && i.role == InputRole::ChromeField && i.buffer.text.is_empty();
         let display_size = i.font_size(cx) - if hint_only {1.} else {0.};
         let mut line = w
@@ -699,11 +721,7 @@ impl Element for InputElement {
             let run = TextRun {len:shown.len(),..runs[0].clone()};
             line = w.text_system().shape_line(shown.into(),px(display_size),&[run],None);
         }
-        let at = if i.buffer.anchor == i.buffer.selection.end {
-            i.buffer.selection.start
-        } else {
-            i.buffer.selection.end
-        };
+        let at = i.caret_index();
         let x = line.x_for_index(at);
         // This signed translation is shared by text, selection, caret, mouse
         // hit testing and IME ranges. A fitting page number uses negative scroll
@@ -751,7 +769,7 @@ impl Element for InputElement {
             cursor.corner_radii = Corners::all(px(0.75));
         }
         PaintState {
-            line,
+            line: Some(line),
             scroll,
             text_y_offset: if quick { px(1.) } else { px(0.) },
             selection,
@@ -774,8 +792,8 @@ impl Element for InputElement {
             let _ = pointer.update(cx,|s,cx| {
                 if s.pointer_anchor.is_none() {return;}
                 if event.pressed_button != Some(MouseButton::Left) {s.stop_pointer();return;}
-                s.pointer_x=Some(event.position.x);
-                s.update_pointer_selection(event.position.x,false,cx);
+                s.pointer_position=Some(event.position);
+                s.update_pointer_selection(event.position,false,cx);
             });
         });
         let pointer = self.0.downgrade();
@@ -788,7 +806,7 @@ impl Element for InputElement {
         w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Capture {
                 let _=pointer.update(cx,|s,cx| {if s.pointer_anchor.is_some(){
-                    if event.button == MouseButton::Left {s.update_pointer_selection(event.position.x,false,cx);}
+                    if event.button == MouseButton::Left {s.update_pointer_selection(event.position,false,cx);}
                     crate::record(serde_json::json!({"event":"input_drag_mouseup","x":f32::from(event.position.x),"selection":[s.buffer.selection.start,s.buffer.selection.end]}));
                     s.stop_pointer();cx.notify();
                 }});
@@ -806,17 +824,23 @@ impl Element for InputElement {
             if let Some(s) = state.selection.take() {
                 w.paint_quad(s);
             }
-            state.line.paint(
-                point(bounds.left() - state.scroll, bounds.top() + state.text_y_offset),
-                bounds.size.height, w, cx,
-            ).ok();
+            if let Some(rows) = &self.1 {
+                let input = self.0.read(cx);
+                let selection = input.buffer.selection.clone();
+                let ink = input.theme.read(cx).selected;
+                rows.paint(bounds, selection, ink, w, cx);
+            } else if let Some(line) = &state.line {
+                line.paint(point(bounds.left() - state.scroll, bounds.top() + state.text_y_offset),
+                    bounds.size.height, w, cx).ok();
+            }
             if w.is_window_active() && focus.is_focused(w) && self.0.read(cx).caret.visible && self.0.read(cx).buffer.selection.is_empty() {
                 w.paint_quad(state.cursor.clone());
             }
         });
         self.0.update(cx, |i, _| {
             i.bounds = Some(bounds);
-            i.line = Some(state.line.clone());
+            i.line = state.line.clone();
+            i.wrapped = self.1.clone();
             i.scroll = state.scroll;
         });
     }

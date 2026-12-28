@@ -55,7 +55,7 @@ pub(crate) mod column_layout;
 mod column_reorder_motion;
 mod pane_controls;
 mod pane_content_geometry;
-pub(crate) use tab_panes::{State as PaneState,request_layout,sidebar_motion,layout as pane_layout,
+pub(crate) use tab_panes::{State as PaneState,request_layout,can_split_here,split_here,sidebar_motion,layout as pane_layout,
     prepare as prepare_panes,viewport_width as pane_viewport_width,page_body_width,mount as mount_panes,
     shell as pane_shell,page_shell,panel_mode,chrome_width as pane_chrome_width,activate_focused as activate_focused_pane,restore_focus as restore_active_pane_focus,
     fit_content_geometry,pane_breadcrumb_width,cycle_pane_key,remote_pane_header_insets,remote_drawer_owner,take_remote_focus,release_pane_popups,

@@ -44,7 +44,7 @@ pub(crate) struct State {
     restoring: bool,
     layout_ratios: std::collections::BTreeMap<Layout,[f32;2]>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    resize_grab: Rc<Cell<Option<Grab>>>,
+    resize_grab: ResizeGrabs,
     resize_start: Option<(Layout,[f32;2])>,
     owner: Rc<RefCell<Option<(WeakEntity<Browser>, u64)>>>,
     pub sidebar_width: Rc<Cell<Option<f32>>>,
@@ -52,6 +52,7 @@ pub(crate) struct State {
     pub shell_width: Rc<Cell<f32>>,
     shared_layout: Rc<Cell<Layout>>,
     shared_order: Rc<Cell<[usize; 4]>>,
+    shared_ratios: Rc<Cell<[f32; 2]>>,
     drop_preview: Rc<RefCell<Option<drop_zone::Preview>>>,
     drop_request: u64,
     pub inspector: super::shared_inspector::Shared,
@@ -84,6 +85,7 @@ impl Default for State {
             shell_width: Default::default(),
             shared_layout: Default::default(),
             shared_order: Rc::new(Cell::new(fm_settings::DEFAULT_PANE_ORDER)),
+            shared_ratios: Rc::new(Cell::new([0.5; 2])),
             drop_preview: Default::default(),
             drop_request: 0,
             inspector: Default::default(), inspector_entry: None, inspector_request: Default::default(),
@@ -145,6 +147,7 @@ pub(crate) struct Embedded {
     content_bounds: Rc<Cell<Bounds<Pixels>>>,
     shared_layout: Rc<Cell<Layout>>,
     shared_order: Rc<Cell<[usize; 4]>>,
+    shared_ratios: Rc<Cell<[f32; 2]>>,
     composer: Rc<RefCell<Option<Compose>>>,
     session_memory: bool,
     parked_seed: Option<u64>,
@@ -681,6 +684,57 @@ pub(crate) fn cycle_pane_key(s: &mut Browser, e: &KeyDownEvent, w: &mut Window, 
     cx.stop_propagation();
     true
 }
+fn split_directory(s: &Browser) -> Option<LocatedFile> {
+    let tab = &s.tabs[s.active];
+    if tab.kind != TabKind::Directory || tab.unavailable || tab.relocating { return None; }
+    tab.view.as_ref()?.root_file.clone()
+}
+
+pub(crate) fn can_split_here(s: &Browser, axis: Axis) -> bool {
+    if split_directory(s).is_none() { return false; }
+    let size = content_bounds(s).get().size;
+    let (state, target) = if let Some(binding) = embedded(s) {
+        if !binding.visible.get() { return false; }
+        (super::pane_geometry::State {
+            layout: binding.shared_layout.get(),
+            order: binding.shared_order.get(),
+            ratios: binding.shared_ratios.get(),
+            active: binding.pane_index,
+        }, binding.pane_index)
+    } else {
+        if !s.is_primary { return false; }
+        (s.tabs[s.active].panes.model.geometry.clone(), 0)
+    };
+    pane_drop_geometry::local_split(&state, size.width.into(), size.height.into(), target, axis).is_some()
+}
+
+pub(crate) fn split_here(s: &mut Browser, axis: Axis, cx: &mut Context<Browser>) {
+    let Some(folder) = split_directory(s) else { return };
+    let source = cx.entity_id();
+    let apply = move |s: &mut Browser, target: usize, cx: &mut Context<Browser>| {
+        let panes = &s.tabs[s.active].panes;
+        let size = panes.bounds.get().size;
+        let Some(plan) = pane_drop_geometry::local_split(
+            &panes.model.geometry, size.width.into(), size.height.into(), target, axis,
+        ) else { return };
+        apply_layout(s, s.active, plan.geometry.layout, Some(PaneContent::Folder(folder)), Some(plan), cx);
+    };
+    if let Some(binding) = embedded(s) {
+        let Some((owner, session)) = binding.owner.borrow().clone() else { return };
+        // The owner will update all its peers, including this one. Release our borrow first.
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |s, cx| {
+                let tab = &s.tabs[s.active];
+                if tab.session.id != session { return; }
+                let Some(index) = tab.panes.model.visible().position(|p| p.entity_id() == source) else { return };
+                apply(s, index + 1, cx);
+            });
+        });
+    } else {
+        apply(s, 0, cx);
+    }
+}
+
 pub(crate) fn request_layout(s: &mut Browser, layout: Layout, cx: &mut Context<Browser>) {
     if let Some(binding) = embedded(s) {
         if let Some((owner, session)) = binding.owner.borrow().clone() {
@@ -798,6 +852,7 @@ fn make_peer(s: &Browser, index: usize, path: PathBuf, bound: Option<LocatedFile
             content_bounds: s.tabs[index].panes.bounds.clone(),
             shared_layout: s.tabs[index].panes.shared_layout.clone(),
             shared_order: s.tabs[index].panes.shared_order.clone(),
+            shared_ratios: s.tabs[index].panes.shared_ratios.clone(),
             composer: Default::default(),
             session_memory: s.workspace.is_none() && s.tabs[index].kind == TabKind::Directory,
             parked_seed: None,
@@ -1064,6 +1119,7 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
         *tab.panes.owner.borrow_mut() = Some((owner.clone(), tab.session.id));
         tab.panes.shared_layout.set(tab.panes.model.geometry.layout);
         tab.panes.shared_order.set(tab.panes.model.geometry.order);
+        tab.panes.shared_ratios.set(tab.panes.model.geometry.ratios);
         for (peer_index, peer) in tab.panes.model.peers.iter().enumerate() {
             let visible = index == s.active
                 && !tab.sleeping
@@ -1283,13 +1339,14 @@ pub(crate) fn page_body_width(s: &Browser, w: &Window, cx: &App) -> f32 {
     }
     viewport_width(s, w, cx)
 }
+type ResizeGrabs = Rc<Cell<Option<[Option<Grab>; 2]>>>;
+
 #[derive(Clone)]
 struct Resize {
     owner: WeakEntity<Browser>,
     session: u64,
-    index: usize,
     layout: Layout,
-    grab: Rc<Cell<Option<Grab>>>,
+    grab: ResizeGrabs,
 }
 impl Render for Resize {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -1332,20 +1389,11 @@ fn resize_to(
         .model
         .geometry
         .geometry(f32::from(bounds.size.width), f32::from(bounds.size.height));
-    if let Some(divider) = g.dividers.get(drag.index) {
-        let coordinate = if divider.axis == Axis::X {
-            position.x - bounds.origin.x
-        } else {
-            position.y - bounds.origin.y
-        };
-        tab.panes
-            .model
-            .geometry
-            .drag_grab(*divider, f32::from(coordinate), grab);
-        cx.notify();
-        return true;
-    }
-    false
+    let x = f32::from(position.x - bounds.origin.x);
+    let y = f32::from(position.y - bounds.origin.y);
+    tab.panes.model.geometry.drag_to(&g, grab, x, y);
+    cx.notify();
+    true
 }
 fn release_resize(s: &mut Browser, session: u64, cx: &mut Context<Browser>) {
     let changed=s.tabs.iter_mut().find(|tab|tab.session.id==session)
@@ -1988,17 +2036,17 @@ fn assemble(
             }))
         })
         .collect();
-    let dividers: Vec<_> = geometry
-        .dividers
-        .into_iter()
+    // Paint the junction last so its four-way cursor wins over both bars.
+    let junction = geometry.junction(width, height);
+    let dividers: Vec<_> = geometry.dividers.iter().copied().rev()
+        .map(|d| (Some(d), d.hit_rect(width, height)))
+        .chain(junction.map(|rect| (None, rect)))
         .filter(|_| floating.is_none())
-        .rev()
-        .map(|divider| {
-            let index = divider.index;
+        .map(|(divider, hit)| {
+            let index = divider.map_or(geometry.dividers.len(), |d| d.index);
             let resize = Resize {
                 owner: owner.clone(),
                 session,
-                index,
                 layout: s.tabs[s.active].panes.model.geometry.layout,
                 grab: s.tabs[s.active].panes.resize_grab.clone(),
             };
@@ -2006,25 +2054,36 @@ fn assemble(
             let key_focus = focus.clone();
             let mouse_focus = focus.clone();
 
-            let handle = divider.handle(width, height);
-            let hit = handle.hit;
+            let active = resize.grab.get();
+            let (target, cursor) = if let Some(d) = divider {
+                let cursor = match d.axis {
+                    Axis::X => CursorStyle::ResizeLeftRight,
+                    Axis::Y => CursorStyle::ResizeUpDown,
+                };
+                let grip = crate::sidebar::splitter::pane_hit(
+                    s, 7_100_000 + index as u64, d.handle(width, height),
+                    active.is_some_and(|g| g[index].is_some()), focus.is_focused(w), &t, cx,
+                );
+                (div().child(grip.size_full()), cursor)
+            } else {
+                #[cfg(windows)]
+                let cursor = CursorStyle::ResizeAll;
+                #[cfg(not(windows))]
+                let cursor = CursorStyle::Crosshair;
+                let accent = rgb(t.accent);
+                let dragging = matches!(active, Some([Some(_), Some(_)]));
+                let dot = div().size(px(8.)).rounded_full()
+                    .when(dragging, |dot| dot.bg(accent))
+                    .group_hover("resize-grip", move |dot| dot.bg(accent));
+                (div().flex().items_center().justify_center().child(dot), cursor)
+            };
             semantic::element(
-                position(
-                    div().child(crate::sidebar::splitter::pane_hit(s,7_100_000+index as u64,handle,
-                        s.tabs[s.active].panes.resize_grab.get().is_some_and(|g|g.index==index),focus.is_focused(w),&t,cx).size_full()),
-                    hit,
-                    width,
-                    height,
-                )
+                position(target, hit, width, height)
                 .id(("tab-pane-divider", index))
                 .occlude()
                 .group("resize-grip")
                 .track_focus(&focus)
-                .cursor(if divider.axis == Axis::X {
-                    CursorStyle::ResizeLeftRight
-                } else {
-                    CursorStyle::ResizeUpDown
-                })
+                .cursor(cursor)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -2039,21 +2098,16 @@ fn assemble(
                             .geometry
                             .geometry(f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let point = (f32::from(e.position.x - bounds.origin.x), f32::from(e.position.y - bounds.origin.y));
-                        if g.hit_test(f32::from(bounds.size.width), f32::from(bounds.size.height), point.0, point.1)
-                            .map(|d| d.index) != Some(index) { return; }
-                        tab.panes.resize_start=Some((tab.panes.model.geometry.layout,tab.panes.model.geometry.ratios));
-                        if let Some(divider) = g.dividers.get(index) {
-                            let coordinate = if divider.axis == Axis::X {
-                                e.position.x - bounds.origin.x
-                            } else {
-                                e.position.y - bounds.origin.y
-                            };
-                            tab.panes
-                                .resize_grab
-                                .set(divider.grab(f32::from(coordinate)));
-                            w.focus(&mouse_focus);
-                            cx.notify();
-                        }
+                        let grabs = g.grab_at(f32::from(bounds.size.width), f32::from(bounds.size.height), point.0, point.1);
+                        let expected = match divider {
+                            Some(d) => grabs[d.index].is_some() && grabs[1 - d.index].is_none(),
+                            None => grabs.iter().all(Option::is_some),
+                        };
+                        if !expected { return; }
+                        tab.panes.resize_start = Some((tab.panes.model.geometry.layout, tab.panes.model.geometry.ratios));
+                        tab.panes.resize_grab.set(Some(grabs));
+                        w.focus(&mouse_focus);
+                        cx.notify();
                     }),
                 )
                 .on_drag(resize, |drag, _, w, cx| {
@@ -2068,9 +2122,11 @@ fn assemble(
                     if !key_focus.is_focused(w) {
                         return;
                     }
-                    let delta = match (divider.axis, e.keystroke.key.as_str()) {
-                        (Axis::X, "left") | (Axis::Y, "up") => -20.,
-                        (Axis::X, "right") | (Axis::Y, "down") => 20.,
+                    let (axis, delta) = match e.keystroke.key.as_str() {
+                        "left" => (Axis::X, -20.),
+                        "right" => (Axis::X, 20.),
+                        "up" => (Axis::Y, -20.),
+                        "down" => (Axis::Y, 20.),
                         _ => return,
                     };
                     if s.tabs[s.active].session.id != session {
@@ -2078,13 +2134,10 @@ fn assemble(
                     }
                     let state = &mut s.tabs[s.active].panes.model.geometry;
                     let geometry = state.geometry(width, height);
-                    let divider = geometry.dividers[index];
-                    let coordinate = if divider.axis == Axis::X {
-                        divider.rect.x + divider.rect.width / 2.
-                    } else {
-                        divider.rect.y + divider.rect.height / 2.
-                    };
-                    state.drag(divider, coordinate + delta);
+                    let Some(d) = geometry.dividers.into_iter().find(|d| {
+                        d.axis == axis && (divider.is_none() || d.index == index)
+                    }) else { return };
+                    state.drag(d, d.center() + delta);
                     cx.notify();
                     cx.stop_propagation();
                 })),
