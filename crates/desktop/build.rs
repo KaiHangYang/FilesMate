@@ -32,6 +32,11 @@ fn main() {
     fs::write(out.join("release-notes.md"), notes).expect("Cannot embed release notes");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
     assert_eq!(env::var("CARGO_CFG_TARGET_ENV").as_deref(), Ok("msvc"), "FilesMate Windows resources require the supported MSVC toolchain");
+    println!("cargo:rerun-if-changed=src/shell_select.cpp");
+    cc::Build::new().cpp(true).define("UNICODE", None)
+        .file("src/shell_select.cpp").compile("shell_select");
+    println!("cargo:rustc-link-lib=uuid");
+    println!("cargo:rustc-link-lib=propsys");
     // Split-pane drag completion may nest GPUI layout, operation notifications
     // and painting on the main thread. The 1 MiB MSVC default exhausted the
     // stack in an unoptimized x64 build. Leave the initial commit unchanged.

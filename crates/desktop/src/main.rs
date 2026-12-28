@@ -115,6 +115,8 @@ mod m14_replay;
 mod media_controls;
 mod office_native;
 mod navigation;
+#[cfg(windows)]
+mod shell_select;
 mod operation_history;
 mod preview_window;
 mod preview_images;
@@ -8861,6 +8863,17 @@ fn main() {
         },
         None => (None, false),
     };
+    #[cfg(windows)]
+    let open_path = open_path.map(|folder| {
+        if fm_platform_windows::system_integration::registered_open_literal(&args).as_ref() == Some(&folder)
+            && read_scope.authorize(&folder).is_ok()
+            && let Some(child) = shell_select::receive(&folder)
+            && read_scope.authorize(&child).is_ok()
+        {
+            return child;
+        }
+        folder
+    });
     if let Some(path)=&open_path {
         if let Err(error)=read_scope.authorize(path) {
             startup_error::exit("Private initial read",&error,&exe);

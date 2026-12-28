@@ -41,6 +41,9 @@ lopdf = { version = "=0.47.0", default-features = false }
 raw-window-handle = "=0.6.2"
 windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Media_Ocr", "Graphics_Imaging"] }
 
+[build-dependencies]
+cc = "1"
+
 [features]
 internal-diagnostics = ["fm-contracts/internal-diagnostics"]
 experimental-native-filename-index = ["experimental-compact-index", "fm-application/experimental-native-filename-index", "dep:miniz_oxide"]
